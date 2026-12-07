@@ -17,6 +17,7 @@ use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod github;
 mod providers;
 mod tools;
 
@@ -51,6 +52,12 @@ impl Local {
         if route == "/retry" {
             return retry_flow(body).await;
         }
+        if route == "/prs/inbox" {
+            return prs_inbox_flow().await;
+        }
+        if route == "/prs/poll" {
+            return prs_poll_flow().await;
+        }
         blocking(move || {
             let _guard = lock();
             dispatch(&route, &body)
@@ -75,6 +82,8 @@ fn dispatch(route: &str, body: &str) -> Result<String, String> {
         "/memory" => save_memory(body),
         "/routine" => save_routine(body),
         "/routine/delete" => delete_routine(body),
+        "/prs/watch" => save_pr_watch(body),
+        "/prs/unwatch" => remove_pr_watch(body),
         "/settings" => save_settings(body),
         "/clear" => clear_messages(),
         other => Err(format!("unknown route: {other}")),
@@ -131,6 +140,48 @@ pub(crate) struct Task {
     /// `open_pull_request`. Older stores have no field.
     #[serde(default)]
     pub pr: String,
+    /// The provider/CLI this task was assigned to. Empty means the app's
+    /// current provider. A watched PR writes its agent here.
+    #[serde(default)]
+    pub agent: String,
+}
+
+/// A PR the owner explicitly took over. Only these entries are polled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PrWatch {
+    pub id: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub agent: String,
+    /// watching | working | waiting | done | error
+    pub status: String,
+    pub fingerprint: String,
+    pub pr_updated: String,
+    pub checked: u64,
+    pub last_task: u64,
+    pub note: String,
+}
+
+impl Default for PrWatch {
+    fn default() -> Self {
+        PrWatch {
+            id: String::new(),
+            repo: String::new(),
+            number: 0,
+            title: String::new(),
+            url: String::new(),
+            agent: String::new(),
+            status: "watching".to_owned(),
+            fingerprint: String::new(),
+            pr_updated: String::new(),
+            checked: 0,
+            last_task: 0,
+            note: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +298,10 @@ fn routines_path(root: &Path) -> PathBuf {
     root.join("routines.json")
 }
 
+fn prs_path(root: &Path) -> PathBuf {
+    root.join("prs.json")
+}
+
 fn load_memory(root: &Path) -> String {
     fs::read_to_string(memory_path(root)).unwrap_or_default()
 }
@@ -263,6 +318,45 @@ fn save_routines(root: &Path, routines: &[Routine]) -> Result<(), String> {
         &routines_path(root),
         &serde_json::to_string_pretty(routines).map_err(|e| e.to_string())?,
     )
+}
+
+fn load_prs(root: &Path) -> Vec<PrWatch> {
+    fs::read_to_string(prs_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_prs(root: &Path, prs: &[PrWatch]) -> Result<(), String> {
+    write_atomic(
+        &prs_path(root),
+        &serde_json::to_string_pretty(prs).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Saves poll results without resurrecting a watch removed while a `gh` call
+/// was in flight, and without dropping a watch added in the meantime.
+fn save_polled_prs(root: &Path, polled: &[PrWatch]) -> Result<(), String> {
+    let current = load_prs(root);
+    let current_ids = current
+        .iter()
+        .map(|watch| watch.id.clone())
+        .collect::<Vec<_>>();
+    let polled_ids = polled
+        .iter()
+        .map(|watch| watch.id.clone())
+        .collect::<Vec<_>>();
+    let mut merged = current
+        .into_iter()
+        .filter(|watch| !polled_ids.contains(&watch.id))
+        .collect::<Vec<_>>();
+    merged.extend(
+        polled
+            .iter()
+            .filter(|watch| current_ids.contains(&watch.id))
+            .cloned(),
+    );
+    save_prs(root, &merged)
 }
 
 fn load_tasks(root: &Path) -> Vec<Task> {
@@ -318,7 +412,12 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
+#[cfg(test)]
 fn create_task(root: &Path, title: String) -> Task {
+    create_task_for(root, title, String::new())
+}
+
+fn create_task_for(root: &Path, title: String, agent: String) -> Task {
     let tasks = load_tasks(root);
     let next = tasks
         .iter()
@@ -333,6 +432,7 @@ fn create_task(root: &Path, title: String) -> Task {
         created: now_ms(),
         updated: now_ms(),
         pr: String::new(),
+        agent,
     };
     let mut all = tasks;
     all.push(task.clone());
@@ -465,6 +565,7 @@ fn state_value(root: &Path, settings: &Settings, messages: &[Message]) -> Value 
         "pending": load_pending(root),
         "memory": load_memory(root),
         "routines": load_routines(root),
+        "prs": load_prs(root),
         "dataDir": root,
         "version": env!("CARGO_PKG_VERSION"),
     })
@@ -565,13 +666,19 @@ async fn message_flow(body: String) -> Result<String, String> {
         return Err("message is longer than 20000 characters".to_owned());
     }
 
+    let agent = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let root = ensure_dir()?;
     let (settings, task) = {
         let _guard = lock();
         if load_pending(&root).is_some() {
             return Err(pending_waiting_error());
         }
-        let task = create_task(&root, title_of(text));
+        let task = create_task_for(&root, title_of(text), agent.clone());
         let user = Message {
             id: message_id(),
             ts: now_ms(),
@@ -591,7 +698,7 @@ async fn message_flow(body: String) -> Result<String, String> {
         return state_json_at(&root);
     }
 
-    if let Err(error) = run_agent(&root, &settings, &task.id).await {
+    if let Err(error) = run_agent(&root, &settings, &task.id, &agent).await {
         let _guard = lock();
         let note = if settings.locale.starts_with("zh") {
             format!("agent 停止：{error}")
@@ -606,8 +713,25 @@ async fn message_flow(body: String) -> Result<String, String> {
 
 /// Runs the model until it answers without a tool call, or stops at an action
 /// that needs the owner's approval.
-async fn run_agent(root: &Path, settings: &Settings, task: &str) -> Result<(), String> {
+async fn run_agent(
+    root: &Path,
+    settings: &Settings,
+    task: &str,
+    agent: &str,
+) -> Result<(), String> {
     const MAX_STEPS: usize = 8;
+    let settings = {
+        let mut chosen = settings.clone();
+        if !agent.trim().is_empty() {
+            chosen.provider = agent.trim().to_owned();
+            // A PR agent chooses its own default model; the HTTP model name
+            // from Settings would be invalid for the CLI.
+            chosen.model.clear();
+            chosen.api_base.clear();
+            chosen.api_key.clear();
+        }
+        chosen
+    };
     for _ in 0..MAX_STEPS {
         let messages = {
             let _guard = lock();
@@ -617,7 +741,7 @@ async fn run_agent(root: &Path, settings: &Settings, task: &str) -> Result<(), S
             let _guard = lock();
             load_memory(root)
         };
-        let reply = providers::complete(settings, &messages, &memory).await?;
+        let reply = providers::complete(&settings, &messages, &memory).await?;
         let (text, call) = tools::parse(&reply);
         {
             let _guard = lock();
@@ -746,7 +870,15 @@ async fn approve_flow(body: String) -> Result<String, String> {
         )?;
         set_task_status(&root, &pending.task, "active")?;
     }
-    if let Err(error) = run_agent(&root, &settings, &pending.task).await {
+    let agent = {
+        let _guard = lock();
+        load_tasks(&root)
+            .iter()
+            .find(|task| task.id == pending.task)
+            .map(|task| task.agent.clone())
+            .unwrap_or_default()
+    };
+    if let Err(error) = run_agent(&root, &settings, &pending.task, &agent).await {
         let _guard = lock();
         let note = if settings.locale.starts_with("zh") {
             format!("agent 停止：{error}")
@@ -756,6 +888,230 @@ async fn approve_flow(body: String) -> Result<String, String> {
         append_note(&root, &pending.task, "system", &note)?;
         set_task_status(&root, &pending.task, "failed")?;
     }
+    state_json_at(&root)
+}
+
+/// The PR inbox: read-only, and never a reason to poll by itself.
+async fn prs_inbox_flow() -> Result<String, String> {
+    let list = blocking(github::inbox)
+        .await
+        .map_err(|e| format!("github task failed: {e}"))??;
+    Ok(json!({ "prs": list }).to_string())
+}
+
+fn save_pr_watch(body: &str) -> Result<String, String> {
+    let input: Value = serde_json::from_str(body).map_err(|e| format!("invalid PR watch: {e}"))?;
+    let repo = input
+        .get("repo")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let number = input.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let url = input
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let agent = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if repo.is_empty() || number == 0 || !url.starts_with("https://github.com/") {
+        return Err("a PR watch needs a GitHub repo, number and URL".to_owned());
+    }
+    if !matches!(agent, "" | "claude-code" | "codex") {
+        return Err("unknown PR agent".to_owned());
+    }
+    let root = ensure_dir()?;
+    let id = format!("{repo}#{number}");
+    let mut prs = load_prs(&root);
+    if let Some(watch) = prs.iter_mut().find(|watch| watch.id == id) {
+        watch.title = title.to_owned();
+        watch.url = url.to_owned();
+        watch.agent = agent.to_owned();
+        watch.status = "watching".to_owned();
+        watch.note.clear();
+    } else {
+        prs.push(PrWatch {
+            id,
+            repo: repo.to_owned(),
+            number,
+            title: title.to_owned(),
+            url: url.to_owned(),
+            agent: agent.to_owned(),
+            status: "watching".to_owned(),
+            ..PrWatch::default()
+        });
+    }
+    save_prs(&root, &prs)?;
+    state_json_at(&root)
+}
+
+fn remove_pr_watch(body: &str) -> Result<String, String> {
+    let input: Value = serde_json::from_str(body).map_err(|e| format!("invalid PR watch: {e}"))?;
+    let id = input.get("id").and_then(Value::as_str).unwrap_or("");
+    let root = ensure_dir()?;
+    let prs = load_prs(&root)
+        .into_iter()
+        .filter(|watch| watch.id != id)
+        .collect::<Vec<_>>();
+    save_prs(&root, &prs)?;
+    state_json_at(&root)
+}
+
+const PR_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+
+/// Polls only the watches the owner explicitly took over. A changed PR wakes
+/// its assigned agent as a normal task, so writes and shell commands still go
+/// through the approval card. This runs while the app is open; closing it
+/// stops the timer because there is no daemon.
+async fn prs_poll_flow() -> Result<String, String> {
+    let root = ensure_dir()?;
+    let settings = {
+        let _guard = lock();
+        load_settings(&root)
+    };
+    let (mut watches, pending) = {
+        let _guard = lock();
+        (load_prs(&root), load_pending(&root))
+    };
+    if watches.is_empty() {
+        return state_json_at(&root);
+    }
+    let mut changed: Vec<(PrWatch, github::PrSnapshot)> = Vec::new();
+    for watch in watches.iter_mut() {
+        if watch.status == "done" {
+            continue;
+        }
+        if pending.is_some() {
+            // One approval slot: do not start another PR task behind it.
+            continue;
+        }
+        if watch.status == "waiting" {
+            watch.status = "watching".to_owned();
+        }
+        let repo = watch.repo.clone();
+        let number = watch.number;
+        let snapshot = match blocking(move || github::view(&repo, number)).await {
+            Ok(result) => result,
+            Err(error) => Err(format!("github task failed: {error}")),
+        };
+        match snapshot {
+            Ok(snapshot) => {
+                let fingerprint = snapshot.fingerprint();
+                watch.checked = now_ms();
+                watch.pr_updated = snapshot.updated.clone();
+                watch.note.clear();
+                if snapshot.state != "OPEN" {
+                    watch.fingerprint = fingerprint;
+                    watch.status = "done".to_owned();
+                    watch.note = "PR is closed".to_owned();
+                } else if watch.fingerprint.is_empty() {
+                    // A PR watched for the first time may already need work:
+                    // run the assigned agent now, then only on later changes.
+                    if changed.is_empty() {
+                        watch.fingerprint = fingerprint;
+                        watch.title = snapshot.title.clone();
+                        watch.last_task = now_ms();
+                        watch.status = "working".to_owned();
+                        changed.push((watch.clone(), snapshot));
+                    } else {
+                        watch.status = "watching".to_owned();
+                        watch.note = "waiting for the previous PR".to_owned();
+                    }
+                } else if watch.fingerprint != fingerprint
+                    && now_ms().saturating_sub(watch.last_task) >= PR_COOLDOWN_MS
+                {
+                    if changed.is_empty() {
+                        watch.fingerprint = fingerprint;
+                        watch.title = snapshot.title.clone();
+                        watch.last_task = now_ms();
+                        watch.status = "working".to_owned();
+                        changed.push((watch.clone(), snapshot));
+                    } else {
+                        watch.status = "watching".to_owned();
+                        watch.note = "waiting for the previous PR".to_owned();
+                    }
+                } else if watch.fingerprint != fingerprint {
+                    // Keep the old fingerprint so the same change is seen again
+                    // after the cooldown, instead of being silently consumed.
+                    watch.note = "waiting for the cooldown".to_owned();
+                } else {
+                    watch.status = "watching".to_owned();
+                }
+            }
+            Err(error) => {
+                watch.checked = now_ms();
+                watch.status = "error".to_owned();
+                watch.note = error;
+            }
+        }
+    }
+    {
+        let _guard = lock();
+        save_polled_prs(&root, &watches)?;
+    }
+
+    for (watch, snapshot) in changed {
+        let still_watched = {
+            let _guard = lock();
+            load_prs(&root).iter().any(|saved| saved.id == watch.id)
+        };
+        if !still_watched {
+            continue;
+        }
+        let task = {
+            let _guard = lock();
+            let title = format!("PR #{} · {}", watch.number, snapshot.title);
+            let task = create_task_for(&root, title, watch.agent.clone());
+            set_task_pr(&root, &task.id, &watch.url)?;
+            let prompt = if settings.locale.starts_with("zh") {
+                format!(
+                    "处理 GitHub PR #{}（{}）：{}\n{}\n\n这是你接管的 PR。先用 gh 查看 diff、评论和检查结果，再做最小修改、运行相关测试，并推送或更新这个 PR。写文件或运行命令前先请求批准。",
+                    watch.number, watch.repo, snapshot.title, watch.url
+                )
+            } else {
+                format!(
+                    "Resolve GitHub PR #{} in {}: {}\n{}\n\nThis PR was assigned to you. Inspect its diff, comments and checks with gh, make the smallest fix, run the relevant tests, and push/update the PR. Ask for approval before writing files or running commands.",
+                    watch.number, watch.repo, snapshot.title, watch.url
+                )
+            };
+            append_note(&root, &task.id, "user", &prompt)?;
+            task
+        };
+        let result = run_agent(&root, &settings, &task.id, &watch.agent).await;
+        if let Err(error) = result {
+            let _guard = lock();
+            let note = if settings.locale.starts_with("zh") {
+                format!("agent 停止：{error}")
+            } else {
+                format!("The agent stopped: {error}")
+            };
+            append_note(&root, &task.id, "system", &note)?;
+            set_task_status(&root, &task.id, "failed")?;
+        }
+        let _guard = lock();
+        let waiting = load_pending(&root)
+            .map(|pending| pending.task == task.id)
+            .unwrap_or(false);
+        let mut prs = load_prs(&root);
+        if let Some(saved) = prs.iter_mut().find(|saved| saved.id == watch.id) {
+            saved.status = if waiting {
+                "waiting".to_owned()
+            } else {
+                "watching".to_owned()
+            };
+            saved.checked = now_ms();
+            save_prs(&root, &prs)?;
+        }
+    }
+
     state_json_at(&root)
 }
 
@@ -852,7 +1208,7 @@ async fn retry_flow(body: String) -> Result<String, String> {
     let input: Value = serde_json::from_str(&body).map_err(|e| format!("invalid retry: {e}"))?;
     let id = input.get("task").and_then(Value::as_str).unwrap_or("");
     let root = ensure_dir()?;
-    let text = {
+    let (text, agent) = {
         let _guard = lock();
         if load_pending(&root).is_some() {
             return Err(pending_waiting_error());
@@ -864,14 +1220,15 @@ async fn retry_flow(body: String) -> Result<String, String> {
         if task.status != "failed" {
             return Err("only a failed task can be retried".to_owned());
         }
-        load_messages(&root)
+        let text = load_messages(&root)
             .into_iter()
             .rev()
             .find(|message| message.role == "user" && message.task == id)
             .map(|message| message.text)
-            .ok_or_else(|| "that task has no message to retry".to_owned())?
+            .ok_or_else(|| "that task has no message to retry".to_owned())?;
+        (text, task.agent)
     };
-    message_flow(json!({ "text": text }).to_string()).await
+    message_flow(json!({ "text": text, "agent": agent }).to_string()).await
 }
 
 fn send_message_at(root: &Path, body: &str) -> Result<String, String> {
@@ -1034,6 +1391,64 @@ mod tests {
         let state = delete_routine_at(&dir, r#"{"id":"R-0001"}"#).unwrap();
         let value: Value = serde_json::from_str(&state).unwrap();
         assert_eq!(value["routines"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pr_watches_round_trip_with_their_agent() {
+        let dir = temp_root("pr-watch");
+        let watch = PrWatch {
+            id: "acme/app#42".to_owned(),
+            repo: "acme/app".to_owned(),
+            number: 42,
+            title: "Fix login".to_owned(),
+            url: "https://github.com/acme/app/pull/42".to_owned(),
+            agent: "codex".to_owned(),
+            status: "watching".to_owned(),
+            ..PrWatch::default()
+        };
+        save_prs(&dir, &[watch]).unwrap();
+        let loaded = load_prs(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "acme/app#42");
+        assert_eq!(loaded[0].agent, "codex");
+        assert_eq!(loaded[0].status, "watching");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_finished_poll_does_not_resurrect_a_removed_watch() {
+        let dir = temp_root("pr-poll-merge");
+        let old = PrWatch {
+            id: "acme/app#1".to_owned(),
+            repo: "acme/app".to_owned(),
+            number: 1,
+            ..PrWatch::default()
+        };
+        save_prs(&dir, &[]).unwrap();
+        // The old watch was stopped while gh was in flight.
+        save_polled_prs(&dir, std::slice::from_ref(&old)).unwrap();
+        assert!(load_prs(&dir).is_empty());
+
+        // A watch added during the poll is kept.
+        let added = PrWatch {
+            id: "acme/app#2".to_owned(),
+            repo: "acme/app".to_owned(),
+            number: 2,
+            ..PrWatch::default()
+        };
+        save_prs(&dir, std::slice::from_ref(&added)).unwrap();
+        save_polled_prs(&dir, &[]).unwrap();
+        assert_eq!(load_prs(&dir)[0].id, added.id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_task_can_be_assigned_to_an_agent() {
+        let dir = temp_root("task-agent");
+        let task = create_task_for(&dir, "PR #42".to_owned(), "claude-code".to_owned());
+        assert_eq!(task.agent, "claude-code");
+        assert_eq!(load_tasks(&dir)[0].agent, "claude-code");
         let _ = fs::remove_dir_all(dir);
     }
 

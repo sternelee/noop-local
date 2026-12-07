@@ -6,23 +6,32 @@ import { InputStyle, mount, safeArea, Scroll, signal, Text, token, View } from "
 import { Input } from "nsh/base";
 import { Icon as NshIcon } from "nsh-icon";
 import {
-  ArrowUp, ChevronLeft, Database, Folder, Info, LayoutGrid, ListTodo, MessageCircle,
-  Repeat, RotateCcw, ScrollText, Settings, SlidersHorizontal, Sparkles, Trash,
+  ArrowUp, ChevronLeft, Database, Folder, GitPullRequest, Info, LayoutGrid, ListTodo, MessageCircle,
+  RefreshCw, Repeat, RotateCcw, ScrollText, Settings, SlidersHorizontal, Sparkles, Trash,
 } from "nsh-icon-lucide";
 import { Local } from "noop-core";
 
 type Role = "user" | "assistant" | "system" | "tool";
 type Message = { id: string; ts: number; role: Role; text: string; task?: string };
-type Task = { id: string; title: string; status: "active" | "waiting" | "done" | "failed" | string; created: number; updated: number; pr?: string };
+type Task = { id: string; title: string; status: "active" | "waiting" | "done" | "failed" | string; created: number; updated: number; pr?: string; agent?: string };
+type PrItem = { repo: string; number: number; title: string; url: string; updated: string; draft: boolean };
+type PrWatch = { id: string; repo: string; number: number; title: string; url: string; agent: string; status: string; fingerprint: string; pr_updated: string; checked: number; last_task: number; note: string };
 type Pending = { id: string; task: string; tool: string; args: Record<string, unknown>; summary: string; created: number };
 type Routine = { id: string; name: string; prompt: string; updated: number };
 type Settings = { display_name: string; workspace: string; provider: string; model: string; api_base: string; api_key: string; locale: string };
 type State = {
   settings: Settings; messages: Message[]; tasks: Task[]; pending: Pending | null;
-  memory: string; routines: Routine[]; dataDir: string; version: string;
+  memory: string; routines: Routine[]; prs: PrWatch[]; dataDir: string; version: string;
 };
 
 let booted = false;
+let prTimer: ReturnType<typeof setInterval> | undefined;
+
+const PR_AGENTS = [
+  { id: "claude-code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "local", label: "Local" },
+] as const;
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const clock = (ts: number) => {
@@ -79,6 +88,7 @@ const ICONS = {
   chat: MessageCircle,
   memory: ScrollText,
   tasks: ListTodo,
+  prs: GitPullRequest,
   routines: Repeat,
   settings: Settings,
   all: LayoutGrid,
@@ -104,7 +114,7 @@ function sendButtonLook(disabled: boolean) {
 
 function App() {
   const state = signal<State | null>(null);
-  const tab = signal<"chat" | "tasks" | "routines" | "settings">("chat");
+  const tab = signal<"chat" | "tasks" | "prs" | "routines" | "settings">("chat");
   const draft = signal("");
   const busy = signal(false);
   const error = signal<string | null>(null);
@@ -116,6 +126,11 @@ function App() {
   const routinePrompt = signal("");
   const settingsSection = signal<"all" | "model" | "workspace" | "memory" | "data" | "about">("all");
   const confirmClear = signal(false);
+  const prItems = signal<PrItem[]>([]);
+  const prAgents = signal<Record<string, string>>({});
+  const prLoading = signal(false);
+  const prPolling = signal(false);
+  const prError = signal<string | null>(null);
 
   const zh = () => (state()?.settings.locale ?? "zh").startsWith("zh");
   const t = (cn: string, en: string) => (zh() ? cn : en);
@@ -133,6 +148,7 @@ function App() {
     settings.set({ ...next.settings });
     memory.set(next.memory ?? "");
     error.set(null);
+    ensurePrTimer();
   };
 
   async function refresh() {
@@ -299,6 +315,78 @@ function App() {
     }
   }
 
+  const prAgentOf = (url: string) => prAgents()[url] ?? "claude-code";
+
+  function ensurePrTimer() {
+    const hasWatches = (s()?.prs.length ?? 0) > 0;
+    if (hasWatches && !prTimer) {
+      prTimer = setInterval(() => void pollWatched(), 60_000);
+    }
+    if (!hasWatches && prTimer) {
+      clearInterval(prTimer);
+      prTimer = undefined;
+    }
+  }
+
+  async function loadInbox() {
+    if (prLoading()) return;
+    prLoading.set(true);
+    prError.set(null);
+    try {
+      const raw = await Local.request("/prs/inbox", "{}");
+      prItems.set((JSON.parse(raw).prs ?? []) as PrItem[]);
+    } catch (e) {
+      prError.set(String(e));
+    } finally {
+      prLoading.set(false);
+    }
+  }
+
+  async function takeOver(item: PrItem) {
+    if (prPolling()) return;
+    const agent = prAgentOf(item.url);
+    prLoading.set(true);
+    prError.set(null);
+    try {
+      adopt(await Local.request("/prs/watch", JSON.stringify({
+        repo: item.repo, number: item.number, title: item.title, url: item.url,
+        agent: agent === "local" ? "" : agent,
+      })));
+      notice.set(t("已接管，开始轮询这个 PR", "Taken over; this PR is now polled"));
+      void pollWatched();
+    } catch (e) {
+      prError.set(String(e));
+    } finally {
+      prLoading.set(false);
+    }
+  }
+
+  async function stopWatching(id: string) {
+    prLoading.set(true);
+    prError.set(null);
+    try {
+      adopt(await Local.request("/prs/unwatch", JSON.stringify({ id })));
+      notice.set(t("已停止轮询", "Stopped polling"));
+    } catch (e) {
+      prError.set(String(e));
+    } finally {
+      prLoading.set(false);
+    }
+  }
+
+  async function pollWatched() {
+    if (prPolling() || !(s()?.prs.length ?? 0)) return;
+    prPolling.set(true);
+    prError.set(null);
+    try {
+      adopt(await Local.request("/prs/poll", "{}"));
+    } catch (e) {
+      prError.set(String(e));
+    } finally {
+      prPolling.set(false);
+    }
+  }
+
   const patch = (key: keyof Settings, value: string) =>
     settings.update((s) => (s ? { ...s, [key]: value } : s));
 
@@ -330,7 +418,11 @@ function App() {
   };
 
   const tabTitle = () =>
-    tab() === "chat" ? t("主会话", "Channel") : tab() === "tasks" ? t("任务", "Tasks") : tab() === "routines" ? t("例行", "Routines") : t("设置", "Settings");
+    tab() === "chat" ? t("主会话", "Channel")
+      : tab() === "tasks" ? t("任务", "Tasks")
+      : tab() === "prs" ? t("PR 审查", "PR review")
+      : tab() === "routines" ? t("例行", "Routines")
+      : t("设置", "Settings");
 
   const SectionTitle = (props: { title: string; count?: number }) => (
     <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingTop: 18, paddingBottom: 4 }}>
@@ -401,6 +493,9 @@ function App() {
     return `${day.getMonth() + 1}/${day.getDate()}`;
   };
 
+  const agentLabel = (agent?: string) =>
+    agent === "claude-code" ? "Claude Code" : agent === "codex" ? "Codex" : agent ? agent : t("当前 Provider", "Current provider");
+
   const statusColor = (status: string) =>
     status === "waiting" ? token("warn") : status === "failed" ? token("destructive") : status === "active" ? token("info") : token("up");
 
@@ -419,7 +514,7 @@ function App() {
   };
 
 
-  const NavItem = (props: { id: "chat" | "tasks" | "routines" | "settings"; label: string; glyph: Glyph; count?: number }) => (
+  const NavItem = (props: { id: "chat" | "tasks" | "prs" | "routines" | "settings"; label: string; glyph: Glyph; count?: number; onPress?: () => void }) => (
     <View
       role="button"
       testID={`nav-${props.id}`}
@@ -428,6 +523,7 @@ function App() {
         notice.set(null);
         confirmClear.set(false);
         tab.set(props.id);
+        props.onPress?.();
       }}
       hoverStyle={{ backgroundColor: token("accent") }}
       style={{
@@ -719,6 +815,7 @@ function App() {
           {t("工具", "Tools")}
         </Text>
         <NavItem id="tasks" label={t("任务", "Tasks")} glyph="tasks" count={s()?.tasks.filter((task) => task.status === "active" || task.status === "waiting").length || undefined} />
+        <NavItem id="prs" label={t("PR 审查", "PR review")} glyph="prs" count={s()?.prs.length || undefined} onPress={() => void loadInbox()} />
         <NavItem id="routines" label={t("例行", "Routines")} glyph="routines" count={s()?.routines.length || undefined} />
         <NavItem id="settings" label={t("设置", "Settings")} glyph="settings" />
         </View>
@@ -929,6 +1026,7 @@ function App() {
                             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                               <Text style={{ fontSize: 11, color: muted, fontVariant: ["tabular-nums"] }}>{task.id}</Text>
                               <Text style={{ fontSize: 11, color, fontWeight: "600" }}>{label}</Text>
+                              {task.agent ? <Text style={{ fontSize: 10.5, color: token("info"), fontWeight: "600" }}>{agentLabel(task.agent)}</Text> : null}
                               <View style={{ flex: 1 }} />
                               <Text style={{ fontSize: 10.5, color: muted }}>{clock(task.updated)}</Text>
                             </View>
@@ -943,6 +1041,112 @@ function App() {
                                 <Button label={t("重试", "Retry")} onPress={() => void retryTask(task.id)} disabled={busy() || !!s()?.pending} testID={`retry-${task.id}`} />
                               </View>
                             ) : null}
+                          </View>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                )}
+              </View>
+            </Scroll>
+          </View>
+        ) : tab() === "prs" ? (
+          <View style={{ flex: 1 }}>
+            <Scroll style={{ flex: 1 }}>
+              <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", paddingHorizontal: 24, paddingBottom: 40, gap: 12 }}>
+                <PageIntro
+                  title={t("PR 审查收件箱", "PR review inbox")}
+                  subtitle={t("列出 GitHub 上请求你审查的 PR。只有你接管并指定 agent 的 PR 会持续轮询；App 关着时不会运行。", "PRs on GitHub that request your review. Only PRs you take over and assign an agent are polled; nothing runs while the app is closed.")}
+                />
+                <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>
+                  {t("Local 使用当前 Provider；Claude Code / Codex 复用本机登录。接管后先跑一次，之后每 60 秒检查。", "Local uses the current provider; Claude Code and Codex reuse their local logins. Taking over runs once, then checks every 60s.")}
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                  <Button label={prLoading() ? t("读取中…", "Loading…") : t("刷新 inbox", "Refresh inbox")} onPress={() => void loadInbox()} disabled={prLoading() || prPolling()} testID="pr-refresh" />
+                  <Button label={prPolling() ? t("检查中…", "Checking…") : t("立即检查已接管", "Check watched now")} onPress={() => void pollWatched()} disabled={prPolling() || !(s()?.prs.length ?? 0)} testID="pr-poll" />
+                  <Text style={{ fontSize: 11.5, color: muted }}>{t("App 打开时每 60 秒检查一次", "Checks every 60s while the app is open")}</Text>
+                </View>
+                {prError() ? (
+                  <View selectable style={{ padding: 10, borderRadius: 8, backgroundColor: token("destructive-tint") }}>
+                    <Text style={{ fontSize: 12, color: token("destructive"), lineHeight: 18 }}>{prError()}</Text>
+                  </View>
+                ) : null}
+
+                <Text style={{ paddingTop: 6, fontSize: 14.5, fontWeight: "600", color: fg }}>{t("待你审查", "Waiting for you")}</Text>
+                {!prItems().length ? (
+                  <View style={{ padding: 16, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: inset }}>
+                    <Text style={{ fontSize: 13, color: muted, lineHeight: 19 }}>
+                      {prLoading() ? t("正在读取 GitHub…", "Reading GitHub…") : t("还没有读取。点“刷新 inbox”从 gh 拉取 review-requested PR。", "Nothing loaded yet. Refresh to read review-requested PRs through gh.")}
+                    </Text>
+                  </View>
+                ) : (
+                  <Each of={prItems()} key={(item) => item.url}>
+                    {(item) => {
+                      const pr = item();
+                      const watched = s()?.prs.some((watch) => watch.id === `${pr.repo}#${pr.number}`) ?? false;
+                      const picked = prAgentOf(pr.url);
+                      return (
+                        <View testID={`pr-item-${pr.number}`} style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: field, gap: 8 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${pr.repo}#${pr.number}`}</Text>
+                            {pr.draft ? <Text style={{ fontSize: 10, color: token("warn"), fontWeight: "600" }}>DRAFT</Text> : null}
+                            <View style={{ flex: 1 }} />
+                            <Text style={{ fontSize: 10.5, color: faint }}>{pr.updated.replace("T", " ").slice(0, 16)}</Text>
+                          </View>
+                          <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19 }}>{pr.title}</Text>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                            <Text style={{ fontSize: 11, color: muted }}>{t("指定 agent", "Agent")}</Text>
+                            <Each of={PR_AGENTS} key={(choice) => choice.id}>
+                              {(choice) => {
+                                const agent = choice();
+                                const active = picked === agent.id;
+                                return (
+                                  <View
+                                    role="button"
+                                    testID={`pr-agent-${pr.number}-${agent.id}`}
+                                    accessibilityLabel={agent.label}
+                                    onPress={() => prAgents.update((all) => ({ ...all, [pr.url]: agent.id }))}
+                                    hoverStyle={{ opacity: 0.86 }}
+                                    style={{ minHeight: 26, justifyContent: "center", paddingHorizontal: 8, borderRadius: 7, borderWidth: 1, borderColor: active ? primary : line, backgroundColor: active ? primary : inset }}
+                                  >
+                                    <Text style={{ fontSize: 11, fontWeight: "500", color: active ? onPrimary : fg }}>{agent.label}</Text>
+                                  </View>
+                                );
+                              }}
+                            </Each>
+                            <View style={{ flex: 1 }} />
+                            <Button label={watched ? t("已接管", "Watched") : t("接管", "Take over")} onPress={() => void takeOver(pr)} disabled={watched || prLoading() || prPolling()} testID={`pr-watch-${pr.number}`} />
+                          </View>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                )}
+
+                <Text style={{ paddingTop: 10, fontSize: 14.5, fontWeight: "600", color: fg }}>{t("已接管", "Watched")}{s()?.prs.length ? ` · ${s()!.prs.length}` : ""}</Text>
+                {!(s()?.prs.length) ? (
+                  <Text style={{ fontSize: 13, color: muted, lineHeight: 19 }}>{t("还没有接管任何 PR。", "No watched PRs yet.")}</Text>
+                ) : (
+                  <Each of={s()!.prs} key={(watch) => watch.id}>
+                    {(item) => {
+                      const watch = item();
+                      const color = watch.status === "error" ? token("destructive") : watch.status === "waiting" ? token("warn") : watch.status === "done" ? token("up") : token("info");
+                      const label = watch.status === "waiting" ? t("等待批准", "Waiting") : watch.status === "working" ? t("处理中", "Working") : watch.status === "done" ? t("已结束", "Closed") : watch.status === "error" ? t("错误", "Error") : t("轮询中", "Watching");
+                      return (
+                        <View testID={`pr-watched-${watch.number}`} style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: inset, gap: 6 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color }} />
+                            <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${watch.repo}#${watch.number}`}</Text>
+                            <Text style={{ fontSize: 10.5, color, fontWeight: "600" }}>{label}</Text>
+                            <View style={{ flex: 1 }} />
+                            <Text style={{ fontSize: 10.5, color: muted }}>{agentLabel(watch.agent)}</Text>
+                          </View>
+                          <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19 }}>{watch.title}</Text>
+                          {watch.note ? <Text style={{ fontSize: 11, color: muted, lineHeight: 16 }}>{watch.note}</Text> : null}
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <Text style={{ fontSize: 10.5, color: faint }}>{watch.checked ? `${t("上次检查", "Checked")} ${clock(watch.checked)}` : t("尚未检查", "Not checked yet")}</Text>
+                            <View style={{ flex: 1 }} />
+                            <Button label={t("停止轮询", "Stop watching")} onPress={() => void stopWatching(watch.id)} disabled={prLoading() || prPolling()} testID={`pr-stop-${watch.number}`} />
                           </View>
                         </View>
                       );
@@ -1133,7 +1337,7 @@ function App() {
                       <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 8 }}>
                         <View selectable><Text style={{ fontSize: 12, color: muted, lineHeight: 18 }}>{s()?.dataDir ?? "…"}</Text></View>
                         <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>
-                          {t("messages.jsonl 保存对话，tasks.json/pending.json 保存任务与待审批，memory.md 保存长期记忆，routines.json 保存例行，settings.json 保存配置。没有 Worker、账号或云端同步。", "messages.jsonl holds the conversation; tasks.json/pending.json hold tasks and approvals; memory.md long-term memory; routines.json routines; settings.json this page. There is no Worker, account or cloud sync.")}
+                          {t("messages.jsonl 保存对话，tasks.json/pending.json 保存任务与待审批，prs.json 保存已接管的 PR，memory.md 保存长期记忆，routines.json 保存例行，settings.json 保存配置。没有 Worker、账号或云端同步。", "messages.jsonl holds the conversation; tasks.json/pending.json hold tasks and approvals; memory.md long-term memory; routines.json routines; settings.json this page. There is no Worker, account or cloud sync.")}
                         </Text>
                         <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
                           <Button label={t("清空对话与任务", "Clear chat & tasks")} onPress={askClear} disabled={busy() || !s()?.messages.length} testID="clear-settings" />

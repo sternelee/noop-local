@@ -6,6 +6,9 @@ import { Local } from "noop-core";
 export async function resetLocal() {
   await Local.request("/clear", "{}");
   const state = JSON.parse(await Local.request("/state", "{}"));
+  for (const pr of state.prs ?? []) {
+    await Local.request("/prs/unwatch", JSON.stringify({ id: pr.id }));
+  }
   for (const routine of state.routines ?? []) {
     await Local.request("/routine/delete", JSON.stringify({ id: routine.id }));
   }

@@ -25,6 +25,10 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
   returned GitHub URL on the task, so the Tasks page shows a `PR #42` chip.
 - A UI that follows `app/`'s shell: a two-column window with a sidebar for decisions, tasks and recent work, a
   conversation with avatars and day dividers, monospace code blocks, and grouped settings cards.
+- **PR review inbox** (`prs.json`): `gh search prs --review-requested=@me` lists PRs waiting for the owner. Only a PR
+  the owner explicitly takes over is written to `prs.json`; only those entries are polled, every 60 seconds while the
+  app is open. A changed PR creates a task assigned to the chosen agent, so writes and shell commands still wait for
+  local approval. Closing the app stops the timer; there is no daemon.
 - **Tasks** (`T-0001`, …) recorded for every message, with `active` / `waiting` / `done` / `failed`; **approvals**
   (`P-…`) shown in the chat. The Tasks page shows the waiting status. A failed task has a **Retry** button that sends
   its message again as a new task. On startup, tasks left `active` (or waiting without an approval) are marked failed
@@ -44,8 +48,8 @@ nsh check               # Rust crate + TypeScript
 bash test.sh             # isolated store, one test file at a time
 ```
 
-`test.sh` also runs the Rust unit tests: **31 tests** (18 Rust + 13 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
-`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx` and `Pending.test.tsx` drive
+`test.sh` also runs the Rust unit tests: **37 tests** (23 Rust + 14 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx` and `Pending.test.tsx` drive
 the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
 
@@ -55,6 +59,7 @@ the real UI with the headless runner's network stub, so no API key or external n
 App.tsx                    chat, tasks, routines and settings UI
 ext/noop-core/src/lib.rs   local store, memory, routines, tasks, approvals, agent loop
 ext/noop-core/src/providers.rs  Anthropic / OpenAI-compatible / Ollama / Claude Code / Codex
+ext/noop-core/src/github.rs     gh inbox, PR snapshots, change fingerprints
 ext/noop-core/src/tools.rs      tool protocol, sandbox, file and shell tools
 nsh.json                   app metadata, theme, network capability
 ```
@@ -65,11 +70,12 @@ nsh.json                   app metadata, theme, network capability
 - Linux: `$XDG_DATA_HOME/noop-local/` or `~/.local/share/noop-local/`
 - Windows: `%APPDATA%\NoopLocal\`
 
-`messages.jsonl` is append-only; `settings.json`, `tasks.json`, `pending.json`, `routines.json` and `memory.md` are
+`messages.jsonl` is append-only; `settings.json`, `tasks.json`, `pending.json`, `prs.json`, `routines.json` and `memory.md` are
 replaced atomically. They are restricted to the owner on Unix.
 
 Clearing the chat asks for confirmation, then removes `messages.jsonl`, `tasks.json` and `pending.json`. Memory,
-routines and settings are kept. The confirmation says this explicitly; there is no undo.
+routines, settings and PR watches are kept: stop a watch on the PR page instead. The confirmation says this
+explicitly; there is no undo.
 
 ## Not yet
 
@@ -78,6 +84,8 @@ routines and settings are kept. The confirmation says this explicitly; there is 
 - A shell timeout: a hung command keeps the agent busy until the app restarts. The Claude Code / Codex and `gh` calls
   have no timeout either.
 - Attachments and optional multi-device sync.
+- GitHub webhooks or a daemon: PR watches poll only while Noop Local is open. `gh` must be logged in, and the
+  `review-requested` search only sees repositories that account can access.
 - Automatic branch creation or pushing for `open_pull_request`: the branch must already exist and `gh` must be logged
   in. The tool only creates the pull request after approval.
 - Signed and notarized release builds: the ad-hoc macOS package and its archive have been built and their signature
@@ -92,6 +100,8 @@ sandboxed; its approval card shows the command and cwd, but the command can stil
 The API key is stored in `settings.json` in plain text (mode `0600`), not in the system keychain.
 `claude-code` and `codex` use the CLI's own login and settings; the local app does not store their credentials, and the
 prompt is sent by the CLI. They are invoked with tools disabled/read-only so file writes and shell commands still go
-through local approvals. `open_pull_request` uses the owner's `gh` login and the workspace's git remote.
+through local approvals. A watched PR sends its title, URL and diff/comments (when the agent reads them) through the
+same provider or CLI. `gh` uses the owner's login; the inbox and PR polls make read-only GitHub requests, and
+`open_pull_request` uses the workspace's git remote.
 
 The Rust request API is the seam where the next parts land.
