@@ -9,7 +9,9 @@
   "dependencies": {
     "noop-core": {
       "path": "ext/noop-core"
-    }
+    },
+    "nsh-icon": "^0.2.3",
+    "nsh-icon-lucide": "^0.2.3"
   },
   "capabilities": {
     "network": {

@@ -4,6 +4,11 @@
 // (model providers, tools, tasks, memory, routines) is built on top of this store.
 import { InputStyle, mount, safeArea, Scroll, signal, Text, token, View } from "nsh";
 import { Input } from "nsh/base";
+import { Icon as NshIcon } from "nsh-icon";
+import {
+  ArrowUp, ChevronLeft, Database, Folder, Info, LayoutGrid, ListTodo, MessageCircle,
+  Repeat, RotateCcw, ScrollText, Settings, SlidersHorizontal, Sparkles, Trash,
+} from "nsh-icon-lucide";
 import { Local } from "noop-core";
 
 type Role = "user" | "assistant" | "system" | "tool";
@@ -50,6 +55,29 @@ function blocksOf(text: string): Block[] {
   flush();
   return blocks;
 }
+
+const ICONS = {
+  chat: MessageCircle,
+  memory: ScrollText,
+  tasks: ListTodo,
+  routines: Repeat,
+  settings: Settings,
+  all: LayoutGrid,
+  model: SlidersHorizontal,
+  workspace: Folder,
+  data: Database,
+  about: Info,
+  back: ChevronLeft,
+  clear: Trash,
+  retry: RotateCcw,
+  send: ArrowUp,
+  empty: Sparkles,
+} as const;
+type Glyph = keyof typeof ICONS;
+
+const GlyphIcon = (props: { name: Glyph; size?: number; opacity?: number; weight?: number }) => (
+  <NshIcon icon={ICONS[props.name]} size={props.size ?? 16} strokeWidth={props.weight ?? 1.8} style={{ opacity: props.opacity ?? 1 }} />
+);
 
 function sendButtonLook(disabled: boolean) {
   return { opacity: disabled ? 0.4 : 1, cursor: disabled ? "default" : "pointer" } as InputStyle;
@@ -286,16 +314,16 @@ function App() {
     tab() === "chat" ? t("主会话", "Channel") : tab() === "tasks" ? t("任务", "Tasks") : tab() === "routines" ? t("例行", "Routines") : t("设置", "Settings");
 
   const SectionTitle = (props: { title: string; count?: number }) => (
-    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingTop: 16, paddingBottom: 5 }}>
-      <Text style={{ flex: 1, fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.4 }}>{props.title}</Text>
-      {props.count ? <Text style={{ fontSize: 10.5, color: faint, fontVariant: ["tabular-nums"] }}>{props.count}</Text> : null}
+    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingTop: 18, paddingBottom: 4 }}>
+      <Text style={{ flex: 1, fontSize: 11.5, fontWeight: "500", color: muted }}>{props.title}</Text>
+      {props.count ? <Text style={{ fontSize: 11, color: faint, fontVariant: ["tabular-nums"] }}>{props.count}</Text> : null}
     </View>
   );
 
   const PageIntro = (props: { title: string; subtitle: string }) => (
     <View style={{ paddingTop: 18, paddingBottom: 4, gap: 4 }}>
-      <Text style={{ fontSize: 19, fontWeight: "700", color: fg }}>{props.title}</Text>
-      <Text style={{ fontSize: 12.5, color: muted, lineHeight: 18 }}>{props.subtitle}</Text>
+      <Text style={{ fontSize: 18, fontWeight: "600", color: fg }}>{props.title}</Text>
+      <Text style={{ fontSize: 13, color: muted, lineHeight: 19 }}>{props.subtitle}</Text>
     </View>
   );
 
@@ -318,7 +346,7 @@ function App() {
       : settingsSection() === "about" ? t("Noop Local 的版本与运行方式。", "The version and shape of Noop Local.")
       : t("全部配置都在客户端内完成，不读写命令行的配置文件。", "Everything is configured in the app; no command-line config files.");
 
-  const SettingsNav = (props: { id: "all" | "model" | "workspace" | "memory" | "data" | "about"; label: string; glyph: string }) => (
+  const SettingsNav = (props: { id: "all" | "model" | "workspace" | "memory" | "data" | "about"; label: string; glyph: Glyph }) => (
     <View
       role="button"
       testID={`settings-nav-${props.id}`}
@@ -334,8 +362,8 @@ function App() {
         backgroundColor: settingsSection() === props.id ? token("accent") : "transparent",
       }}
     >
-      <Text style={{ width: 15, fontSize: 11, color: muted, textAlign: "center" }}>{props.glyph}</Text>
-      <Text style={{ flex: 1, fontSize: 12.5, fontWeight: settingsSection() === props.id ? "600" : "400", color: fg }}>{props.label}</Text>
+      <GlyphIcon name={props.glyph} size={15} opacity={settingsSection() === props.id ? 1 : 0.58} />
+      <Text style={{ flex: 1, fontSize: 13, fontWeight: settingsSection() === props.id ? "500" : "400", color: fg }}>{props.label}</Text>
     </View>
   );
 
@@ -372,7 +400,7 @@ function App() {
   };
 
 
-  const NavItem = (props: { id: "chat" | "tasks" | "routines" | "settings"; label: string; glyph: string; count?: number }) => (
+  const NavItem = (props: { id: "chat" | "tasks" | "routines" | "settings"; label: string; glyph: Glyph; count?: number }) => (
     <View
       role="button"
       testID={`nav-${props.id}`}
@@ -384,15 +412,15 @@ function App() {
       }}
       hoverStyle={{ backgroundColor: token("accent") }}
       style={{
-        flexDirection: "row", alignItems: "center", gap: 9,
-        paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8,
+        minHeight: 34, flexDirection: "row", alignItems: "center", gap: 10,
+        paddingHorizontal: 10, borderRadius: 8,
         backgroundColor: tab() === props.id ? token("accent") : "transparent",
       }}
     >
-      <Text style={{ width: 16, fontSize: 12, color: tab() === props.id ? fg : muted, textAlign: "center" }}>{props.glyph}</Text>
-      <Text style={{ flex: 1, fontSize: 13, fontWeight: tab() === props.id ? "600" : "400", color: fg }}>{props.label}</Text>
+      <GlyphIcon name={props.glyph} size={16} opacity={tab() === props.id ? 1 : 0.58} />
+      <Text style={{ flex: 1, fontSize: 14, fontWeight: tab() === props.id ? "500" : "400", color: fg }}>{props.label}</Text>
       {props.count ? (
-        <Text style={{ fontSize: 10.5, color: muted, fontVariant: ["tabular-nums"] }}>{props.count}</Text>
+        <Text style={{ fontSize: 11, color: muted, fontVariant: ["tabular-nums"] }}>{props.count}</Text>
       ) : null}
     </View>
   );
@@ -406,14 +434,33 @@ function App() {
       hoverStyle={props.disabled ? undefined : { opacity: 0.86 }}
       activeStyle={props.disabled ? undefined : { opacity: 0.72 }}
       style={{
-        paddingHorizontal: 14,
-        paddingVertical: 9,
+        minHeight: 32,
+        paddingHorizontal: 12,
+        alignItems: "center",
+        justifyContent: "center",
         borderRadius: 8,
-        backgroundColor: props.primary ? primary : secondary,
+        borderWidth: props.primary ? 0 : 1,
+        borderColor: border,
+        backgroundColor: props.primary ? primary : field,
         opacity: props.disabled ? 0.45 : 1,
       }}
     >
-      <Text style={{ fontSize: 13, fontWeight: "600", color: props.primary ? onPrimary : fg }}>{props.label}</Text>
+      <Text style={{ fontSize: 13, fontWeight: "500", color: props.primary ? onPrimary : fg }}>{props.label}</Text>
+    </View>
+  );
+
+  const IconButton = (props: { glyph: Glyph; label: string; onPress: () => void; disabled?: boolean; testID?: string }) => (
+    <View
+      role="button"
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      accessibilityState={{ disabled: !!props.disabled }}
+      onPress={() => !props.disabled && props.onPress()}
+      hoverStyle={props.disabled ? undefined : { backgroundColor: token("accent") }}
+      activeStyle={props.disabled ? undefined : { opacity: 0.7 }}
+      style={{ width: 28, height: 28, borderRadius: 7, alignItems: "center", justifyContent: "center", opacity: props.disabled ? 0.4 : 1 }}
+    >
+      <GlyphIcon name={props.glyph} size={16} opacity={0.62} />
     </View>
   );
 
@@ -535,18 +582,20 @@ function App() {
 
   return (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: bg, paddingTop: safeArea().top }}>
-      <View style={{ width: 268, paddingHorizontal: 12, paddingTop: 14, paddingBottom: 8, gap: 1 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 10, paddingBottom: 16 }}>
-          <View style={{ width: 30, height: 30, borderRadius: 9, backgroundColor: primary, alignItems: "center", justifyContent: "center" }}>
-            <Text style={{ fontSize: 14, fontWeight: "800", color: onPrimary }}>N</Text>
+      <View style={{ width: 268, paddingHorizontal: 10, paddingTop: 10, paddingBottom: 8, backgroundColor: sidebar }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 10, paddingTop: 4, paddingBottom: 12 }}>
+          <View style={{ width: 24, height: 24, borderRadius: 7, backgroundColor: primary }}>
+            <View style={{ position: "absolute", right: -2, bottom: -2, width: 8, height: 8, borderRadius: 4, backgroundColor: token("up"), borderWidth: 2, borderColor: sidebar }} />
           </View>
           <View style={{ flex: 1, gap: 1 }}>
-            <Text style={{ fontSize: 15, fontWeight: "700", color: fg }}>Noop</Text>
+            <Text style={{ fontSize: 15, fontWeight: "600", color: fg }}>Noop</Text>
             <Text style={{ fontSize: 10.5, color: muted }}>{t("本地 · 无 Worker", "Local · no Worker")}</Text>
           </View>
         </View>
 
-        <NavItem id="chat" label={t("主会话", "Channel")} glyph="◉" />
+        <Scroll style={{ flex: 1 }}>
+        <View style={{ gap: 1 }}>
+        <NavItem id="chat" label={t("主会话", "Channel")} glyph="chat" />
         <View
           role="button"
           testID="nav-memory"
@@ -555,11 +604,11 @@ function App() {
           hoverStyle={{ backgroundColor: token("accent") }}
           style={{ flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8 }}
         >
-          <Text style={{ width: 16, fontSize: 12, color: muted, textAlign: "center" }}>▤</Text>
-          <Text style={{ flex: 1, fontSize: 13, color: fg }}>{t("记忆", "Memory")}</Text>
+          <GlyphIcon name="memory" size={16} opacity={0.58} />
+          <Text style={{ flex: 1, fontSize: 14, color: fg }}>{t("记忆", "Memory")}</Text>
         </View>
 
-        <SectionTitle title={t("待你决定", "NEEDS YOUR DECISION")} />
+        <SectionTitle title={t("待你决定", "Needs your decision")} />
         {s()?.pending ? (
           <View
             role="button"
@@ -577,7 +626,7 @@ function App() {
 
         {s()?.tasks.filter((task) => task.status === "active").length ? (
           <>
-            <SectionTitle title={t("进行中", "IN PROGRESS")} count={s()!.tasks.filter((task) => task.status === "active").length} />
+            <SectionTitle title={t("进行中", "In progress")} count={s()!.tasks.filter((task) => task.status === "active").length} />
             <Each of={s()!.tasks.filter((task) => task.status === "active").slice().reverse().slice(0, 4)} key={(task) => task.id}>
               {(item) => {
                 const task = item();
@@ -601,7 +650,7 @@ function App() {
 
         {s()?.tasks.filter((task) => task.status === "waiting").length ? (
           <>
-            <SectionTitle title={t("排队", "QUEUED")} count={s()!.tasks.filter((task) => task.status === "waiting").length} />
+            <SectionTitle title={t("排队", "Queued")} count={s()!.tasks.filter((task) => task.status === "waiting").length} />
             <Each of={s()!.tasks.filter((task) => task.status === "waiting").slice().reverse().slice(0, 5)} key={(task) => task.id}>
               {(item) => {
                 const task = item();
@@ -625,7 +674,7 @@ function App() {
 
         {s()?.tasks.filter((task) => task.status === "done" || task.status === "failed").length ? (
           <>
-            <SectionTitle title={t("最近", "RECENT")} />
+            <SectionTitle title={t("最近", "Recent")} />
             <Each of={s()!.tasks.filter((task) => task.status === "done" || task.status === "failed").slice().reverse().slice(0, 4)} key={(task) => task.id}>
               {(item) => {
                 const task = item();
@@ -647,14 +696,14 @@ function App() {
           </>
         ) : null}
 
-        <View style={{ flex: 1 }} />
-
-        <Text style={{ paddingHorizontal: 10, paddingTop: 12, paddingBottom: 5, fontSize: 10.5, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>
-          {t("工具", "TOOLS")}
+        <Text style={{ paddingHorizontal: 10, paddingTop: 18, paddingBottom: 4, fontSize: 11.5, fontWeight: "500", color: muted }}>
+          {t("工具", "Tools")}
         </Text>
-        <NavItem id="tasks" label={t("任务", "Tasks")} glyph="○" count={s()?.tasks.filter((task) => task.status === "active" || task.status === "waiting").length || undefined} />
-        <NavItem id="routines" label={t("例行", "Routines")} glyph="↻" count={s()?.routines.length || undefined} />
-        <NavItem id="settings" label={t("设置", "Settings")} glyph="⚙" />
+        <NavItem id="tasks" label={t("任务", "Tasks")} glyph="tasks" count={s()?.tasks.filter((task) => task.status === "active" || task.status === "waiting").length || undefined} />
+        <NavItem id="routines" label={t("例行", "Routines")} glyph="routines" count={s()?.routines.length || undefined} />
+        <NavItem id="settings" label={t("设置", "Settings")} glyph="settings" />
+        </View>
+        </Scroll>
 
         <View style={{ gap: 5, paddingHorizontal: 10, paddingTop: 10, marginTop: 6, borderTopWidth: 1, borderColor: line }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -674,46 +723,46 @@ function App() {
       </View>
 
       <View style={{ flex: 1, backgroundColor: card, borderLeftWidth: 1, borderColor: line }}>
-        <View style={{ height: 52, paddingHorizontal: 14, borderBottomWidth: 1, borderColor: line, flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ height: 52, paddingHorizontal: 16, borderBottomWidth: 1, borderColor: line, flexDirection: "row", alignItems: "center", gap: 8 }}>
           {tab() !== "chat" ? (
             <View
               role="button"
               testID="back-chat"
               onPress={() => { notice.set(null); confirmClear.set(false); tab.set("chat"); }}
               hoverStyle={{ backgroundColor: token("accent") }}
-              style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 6, paddingVertical: 4, borderRadius: 7 }}
+              style={{ minHeight: 28, flexDirection: "row", alignItems: "center", gap: 2, paddingHorizontal: 4, borderRadius: 7 }}
             >
-              <Text style={{ fontSize: 15, color: muted }}>‹</Text>
-              <Text style={{ fontSize: 12.5, color: muted }}>{t("主会话", "Channel")}</Text>
+              <GlyphIcon name="back" size={15} opacity={0.68} />
+              <Text style={{ fontSize: 13, color: muted }}>{t("主会话", "Channel")}</Text>
             </View>
           ) : null}
-          <Text style={{ flex: 1, fontSize: 14.5, fontWeight: "600", color: fg }}>{tabTitle()}</Text>
-          {tab() === "chat" && s()?.messages.length ? <Button label={t("清空", "Clear")} onPress={askClear} disabled={busy()} testID="clear" /> : null}
+          <Text style={{ flex: 1, fontSize: 16, fontWeight: "500", color: fg }}>{tabTitle()}</Text>
+          {tab() === "chat" && s()?.messages.length ? <IconButton glyph="clear" label={t("清空对话与任务", "Clear chat & tasks")} onPress={askClear} disabled={busy()} testID="clear" /> : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: token("up") }} />
-            <Text style={{ fontSize: 11.5, color: muted }}>{t("本地", "Live")}</Text>
+            <Text style={{ fontSize: 12, color: muted }}>{t("实时", "Live")}</Text>
           </View>
         </View>
         <View style={{ flex: 1 }}>
         {tab() === "chat" ? (
           <View style={{ flex: 1 }}>
             <Scroll style={{ flex: 1 }}>
-              <View style={{ width: "100%", maxWidth: 860, alignSelf: "center", paddingHorizontal: 20, paddingTop: 18, paddingBottom: 24, gap: 16 }}>
+              <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", paddingHorizontal: 24, paddingTop: 20, paddingBottom: 28, gap: 16 }}>
                 {!s() ? (
                   <Text style={{ color: muted, fontSize: 13 }}>{t("正在打开本地存储…", "Opening local storage…")}</Text>
                 ) : s()!.messages.length === 0 ? (
-                  <View style={{ paddingTop: 44, gap: 12, alignItems: "center" }}>
-                    <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: inset, borderWidth: 1, borderColor: line, alignItems: "center", justifyContent: "center" }}>
-                      <Text style={{ fontSize: 22, color: fg }}>◎</Text>
+                  <View style={{ paddingTop: 72, gap: 12, alignItems: "center" }}>
+                    <View style={{ width: 46, height: 46, borderRadius: 14, backgroundColor: inset, borderWidth: 1, borderColor: line, alignItems: "center", justifyContent: "center" }}>
+                      <GlyphIcon name="empty" size={21} opacity={0.72} />
                     </View>
-                    <Text style={{ fontSize: 24, fontWeight: "700", color: fg }}>{t("今天想做什么？", "What should we do today?")}</Text>
-                    <Text style={{ fontSize: 13, color: muted, textAlign: "center", maxWidth: 470, lineHeight: 20 }}>
+                    <Text style={{ fontSize: 20, fontWeight: "600", color: fg }}>{t("今天想做什么？", "What should we do today?")}</Text>
+                    <Text style={{ fontSize: 13.5, color: muted, textAlign: "center", maxWidth: 470, lineHeight: 21 }}>
                       {t(
                         "配置模型后，agent 会读写工作区、调用工具并在这里回复。对话只保存在本机；只有发给 Provider 的请求会离开。",
                         "Once a model is configured, the agent reads and writes your workspace, uses tools and replies here. The conversation is stored here; only requests to your provider leave this machine.",
                       )}
                     </Text>
-                    <View style={{ flexDirection: "row", gap: 8, paddingTop: 6 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 8, paddingTop: 6 }}>
                       <Button label={t("看看工作区", "Look around")} onPress={() => draft.set(t("看看工作区里有什么，然后简要告诉我。", "Look around the workspace and give me a short summary."))} testID="suggestion-0" />
                       <Button label={t("检查项目状态", "Check the project")} onPress={() => draft.set(t("检查当前项目的状态，指出最需要注意的一件事。", "Check the state of this project and point out the one thing that needs attention."))} testID="suggestion-1" />
                       <Button label={t("整理今天", "Plan today")} onPress={() => draft.set(t("根据工作区里的内容，帮我整理今天最值得做的三件事。", "From what is in the workspace, plan the three things most worth doing today."))} testID="suggestion-2" />
@@ -728,45 +777,43 @@ function App() {
                       return (
                         <View style={{ gap: 14 }}>
                           {divider ? (
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingTop: 2 }}>
-                              <View style={{ flex: 1, height: 1, backgroundColor: line }} />
-                              <Text style={{ fontSize: 10.5, color: faint }}>{dayLabel(m.ts)}</Text>
-                              <View style={{ flex: 1, height: 1, backgroundColor: line }} />
+                            <View style={{ alignItems: "center", paddingTop: 8 }}>
+                              <Text style={{ fontSize: 11, color: faint }}>{dayLabel(m.ts)}</Text>
                             </View>
                           ) : null}
                           {note ? (
-                            <View testID={`message-${m.role}`} style={{ flexDirection: "row", gap: 10, paddingLeft: 38 }}>
-                              <View style={{ width: 2, borderRadius: 1, backgroundColor: line }} />
-                              <View selectable style={{ flex: 1, paddingVertical: 2 }}>
-                                <Text style={{ fontSize: 12, color: muted, lineHeight: 18 }}>{m.text}</Text>
+                            <View testID={`message-${m.role}`} style={{ paddingLeft: 38 }}>
+                              <View selectable style={{ paddingVertical: 2 }}>
+                                <Text style={{ fontSize: 13, color: muted, lineHeight: 19 }}>{m.text}</Text>
                               </View>
                             </View>
+                          ) : mine ? (
+                            <View testID="message-user" style={{ alignItems: "flex-end", gap: 5 }}>
+                              <View selectable style={{ maxWidth: "78%", backgroundColor: accent(), paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10 }}>
+                                <Text style={{ color: fg, fontSize: 15, lineHeight: 22 }}>{m.text}</Text>
+                              </View>
+                              <Text style={{ fontSize: 10.5, color: faint }}>{clock(m.ts)}{m.task ? ` · ${m.task}` : ""}</Text>
+                            </View>
                           ) : (
-                            <View testID={`message-${m.role}`} style={{ flexDirection: mine ? "row-reverse" : "row", alignItems: "flex-start", gap: 10 }}>
+                            <View testID="message-assistant" style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
                               <Avatar role={m.role} />
-                              <View style={{ flex: 1, minWidth: 0, alignItems: mine ? "flex-end" : "flex-start", gap: 4 }}>
+                              <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                                  <Text style={{ fontSize: 12, fontWeight: "600", color: fg }}>{mine ? t("你", "You") : "Noop Local"}</Text>
+                                  <Text style={{ fontSize: 13.5, fontWeight: "600", color: fg }}>Noop Local</Text>
                                   <Text style={{ fontSize: 10.5, color: faint }}>{clock(m.ts)}</Text>
                                   {m.task ? <Text style={{ fontSize: 10, color: faint }}>· {m.task}</Text> : null}
                                 </View>
-                                {mine ? (
-                                  <View selectable style={{ maxWidth: 560, backgroundColor: primary, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 12 }}>
-                                    <Text style={{ color: onPrimary, fontSize: 14, lineHeight: 21 }}>{m.text}</Text>
-                                  </View>
-                                ) : (
-                                  <View selectable style={{ maxWidth: 660, paddingTop: 1, gap: 8 }}>
-                                    <Each of={blocksOf(m.text)} key={(block) => block.id}>
-                                      {(block) => block().kind === "code" ? (
-                                        <View style={{ alignSelf: "stretch", paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: line, backgroundColor: inset }}>
-                                          <Text style={{ fontFamily: "monospace", fontSize: 12, lineHeight: 18, color: fg }}>{block().body}</Text>
-                                        </View>
-                                      ) : (
-                                        <Text style={{ color: fg, fontSize: 14, lineHeight: 23 }}>{block().body}</Text>
-                                      )}
-                                    </Each>
-                                  </View>
-                                )}
+                                <View selectable style={{ maxWidth: 700, paddingTop: 1, gap: 8 }}>
+                                  <Each of={blocksOf(m.text)} key={(block) => block.id}>
+                                    {(block) => block().kind === "code" ? (
+                                      <View style={{ alignSelf: "stretch", paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: line, backgroundColor: inset }}>
+                                        <Text style={{ fontFamily: "monospace", fontSize: 12.5, lineHeight: 19, color: fg }}>{block().body}</Text>
+                                      </View>
+                                    ) : (
+                                      <Text style={{ color: fg, fontSize: 15, lineHeight: 23 }}>{block().body}</Text>
+                                    )}
+                                  </Each>
+                                </View>
                               </View>
                             </View>
                           )}
@@ -793,8 +840,8 @@ function App() {
             {s()?.pending ? <ApprovalCard pending={s()!.pending!} /> : null}
 
             <View style={{ paddingHorizontal: 20, paddingTop: 8, paddingBottom: Math.max(12, safeArea().bottom), backgroundColor: bg }}>
-              <View style={{ width: "100%", maxWidth: 860, alignSelf: "center", gap: 6 }}>
-                <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, padding: 7, paddingLeft: 14, borderRadius: 13, borderWidth: 1, borderColor: line, backgroundColor: field }}>
+              <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, padding: 7, paddingLeft: 14, borderRadius: 22, borderWidth: 1, borderColor: border, backgroundColor: field, boxShadow: "0 4px 16px rgba(0,0,0,0.06)" }}>
                   <Input
                     testID="composer"
                     value={draft()}
@@ -809,8 +856,8 @@ function App() {
                       maxHeight: 160,
                       paddingVertical: 5,
                       color: fg,
-                      fontSize: 14,
-                      lineHeight: 21,
+                      fontSize: 15,
+                      lineHeight: 22,
                     }}
                   />
                   <View
@@ -822,34 +869,30 @@ function App() {
                     hoverStyle={busy() || s()?.pending || !draft().trim() ? undefined : { opacity: 0.86 }}
                     activeStyle={busy() || s()?.pending || !draft().trim() ? undefined : { opacity: 0.7 }}
                     style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 17,
+                      width: 32,
+                      height: 32,
+                      borderRadius: 16,
                       alignItems: "center",
                       justifyContent: "center",
                       backgroundColor: primary,
                       ...sendButtonLook(busy() || !!s()?.pending || !draft().trim()),
                     }}
                   >
-                    <Text style={{ fontSize: 16, fontWeight: "700", color: onPrimary }}>{busy() ? "…" : "↑"}</Text>
+                    {busy() ? <Text style={{ fontSize: 13, fontWeight: "700", color: onPrimary }}>…</Text> : <NshIcon icon={ICONS.send.replaceAll("currentColor", "%23ffffff")} size={16} strokeWidth={2.2} />}
                   </View>
                 </View>
                 {s()?.pending ? (
                   <Text style={{ width: "100%", fontSize: 10.5, color: token("warn") }}>
                     {t("有操作在等待批准，先批准或拒绝后才能继续。", "An action is waiting for approval; approve or deny it to continue.")}
                   </Text>
-                ) : (
-                  <Text style={{ width: "100%", fontSize: 10.5, color: faint }}>
-                    {t("Enter 发送 · 数据只保存在本机", "Enter to send · data stays on this machine")}
-                  </Text>
-                )}
+                ) : null}
               </View>
             </View>
           </View>
         ) : tab() === "tasks" ? (
           <View style={{ flex: 1 }}>
             <Scroll style={{ flex: 1 }}>
-              <View style={{ width: "100%", maxWidth: 760, alignSelf: "center", paddingHorizontal: 20, paddingBottom: 40, gap: 8 }}>
+              <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", paddingHorizontal: 24, paddingBottom: 40, gap: 8 }}>
                 <PageIntro title={t("全部任务", "All tasks")} subtitle={t("每次发消息都会建立一个任务；需要批准的操作会停在这里。", "Each message creates a task; actions that need approval wait for you.")} />
                 <ErrorNote />
                 {!s()?.tasks.length ? (
@@ -861,7 +904,7 @@ function App() {
                       const color = task.status === "waiting" ? token("warn") : task.status === "failed" ? token("destructive") : task.status === "active" ? token("info") : token("up");
                       const label = task.status === "waiting" ? t("等待批准", "Waiting") : task.status === "failed" ? t("失败", "Failed") : task.status === "active" ? t("进行中", "Active") : t("完成", "Done");
                       return (
-                        <View testID={`task-${task.id}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, padding: 12, borderRadius: 9, borderWidth: 1, borderColor: border, backgroundColor: card }}>
+                        <View testID={`task-${task.id}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, paddingVertical: 12, borderBottomWidth: 0.5, borderColor: line }}>
                           <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color, marginTop: 5 }} />
                           <View style={{ flex: 1, gap: 3 }}>
                             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -888,7 +931,7 @@ function App() {
         ) : tab() === "routines" ? (
           <View style={{ flex: 1 }}>
             <Scroll style={{ flex: 1 }}>
-              <View style={{ width: "100%", maxWidth: 760, alignSelf: "center", paddingHorizontal: 20, paddingBottom: 40, gap: 14 }}>
+              <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", paddingHorizontal: 24, paddingBottom: 40, gap: 14 }}>
                 <PageIntro title={t("保存的例行", "Saved routines")} subtitle={t("保存常用指令，需要时手动运行。没有后台调度，应用关着就不会跑。", "Saved prompts you run by hand. There is no background scheduler; nothing runs while the app is closed.")} />
                 <ErrorNote />
                 <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: border, backgroundColor: card, gap: 12 }}>
@@ -934,26 +977,26 @@ function App() {
             {settingsNarrow() ? null : (
               <View style={{ width: 204, minWidth: 204, maxWidth: 204, flexShrink: 0, backgroundColor: bg, borderRightWidth: 1, borderColor: line, paddingHorizontal: 10, paddingTop: 12, gap: 1 }}>
                 <Text style={{ paddingHorizontal: 10, paddingBottom: 8, fontSize: 10.5, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("设置", "SETTINGS")}</Text>
-                <SettingsNav id="all" glyph="▦" label={t("全部", "All")} />
-                <SettingsNav id="model" glyph="◈" label={t("模型", "Model")} />
-                <SettingsNav id="workspace" glyph="▢" label={t("工作区", "Workspace")} />
-                <SettingsNav id="memory" glyph="▤" label={t("长期记忆", "Memory")} />
-                <SettingsNav id="data" glyph="▣" label={t("本地数据", "Local data")} />
-                <SettingsNav id="about" glyph="ⓘ" label={t("关于", "About")} />
+                <SettingsNav id="all" glyph="all" label={t("全部", "All")} />
+                <SettingsNav id="model" glyph="model" label={t("模型", "Model")} />
+                <SettingsNav id="workspace" glyph="workspace" label={t("工作区", "Workspace")} />
+                <SettingsNav id="memory" glyph="memory" label={t("长期记忆", "Memory")} />
+                <SettingsNav id="data" glyph="data" label={t("本地数据", "Local data")} />
+                <SettingsNav id="about" glyph="about" label={t("关于", "About")} />
               </View>
             )}
 
             <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
               <Scroll style={{ flex: 1 }}>
-                <View style={{ width: "100%", maxWidth: 760, minWidth: 0, alignSelf: "center", paddingHorizontal: settingsNarrow() ? 12 : 20, paddingBottom: 40, gap: 14 }}>
+                <View style={{ width: "100%", maxWidth: 880, minWidth: 0, alignSelf: "center", paddingHorizontal: settingsNarrow() ? 12 : 24, paddingBottom: 40, gap: 14 }}>
                   {settingsNarrow() ? (
                     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 2, paddingTop: 10, paddingBottom: 2, borderBottomWidth: 1, borderColor: line }}>
-                      <SettingsNav id="all" glyph="▦" label={t("全部", "All")} />
-                      <SettingsNav id="model" glyph="◈" label={t("模型", "Model")} />
-                      <SettingsNav id="workspace" glyph="▢" label={t("工作区", "Workspace")} />
-                      <SettingsNav id="memory" glyph="▤" label={t("长期记忆", "Memory")} />
-                      <SettingsNav id="data" glyph="▣" label={t("本地数据", "Local data")} />
-                      <SettingsNav id="about" glyph="ⓘ" label={t("关于", "About")} />
+                      <SettingsNav id="all" glyph="all" label={t("全部", "All")} />
+                      <SettingsNav id="model" glyph="model" label={t("模型", "Model")} />
+                      <SettingsNav id="workspace" glyph="workspace" label={t("工作区", "Workspace")} />
+                      <SettingsNav id="memory" glyph="memory" label={t("长期记忆", "Memory")} />
+                      <SettingsNav id="data" glyph="data" label={t("本地数据", "Local data")} />
+                      <SettingsNav id="about" glyph="about" label={t("关于", "About")} />
                     </View>
                   ) : null}
 
@@ -968,7 +1011,7 @@ function App() {
                   {showSection("workspace") ? (
                     <View style={{ gap: 8 }}>
                       <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("工作区", "WORKSPACE")}</Text>
-                      <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: bg, gap: 14 }}>
+                      <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 14 }}>
                         <Field label={t("你的名字", "Your name")} testID="setting-name" value={settings()?.display_name ?? ""} onChange={(v) => patch("display_name", v)} />
                         <Field
                           label={t("工作区", "Workspace")} testID="setting-workspace"
@@ -985,7 +1028,7 @@ function App() {
                   {showSection("model") ? (
                     <View style={{ gap: 8 }}>
                       <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("模型", "MODEL")}</Text>
-                      <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: bg, gap: 14 }}>
+                      <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 14 }}>
                         <Field
                           label={t("模型 Provider", "Model provider")} testID="setting-provider"
                           value={settings()?.provider ?? ""}
@@ -1010,7 +1053,7 @@ function App() {
                   {showSection("memory") ? (
                     <View style={{ gap: 8 }}>
                       <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("长期记忆", "MEMORY")}</Text>
-                      <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: bg }}>
+                      <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset }}>
                         <Field
                           label={t("Noop 应该记住什么", "What Noop should remember")} testID="setting-memory"
                           value={memory()}
@@ -1026,7 +1069,7 @@ function App() {
                   {showSection("data") ? (
                     <View style={{ gap: 8 }}>
                       <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("本地数据", "LOCAL DATA")}</Text>
-                      <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: bg, gap: 8 }}>
+                      <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 8 }}>
                         <View selectable><Text style={{ fontSize: 12, color: muted, lineHeight: 18 }}>{s()?.dataDir ?? "…"}</Text></View>
                         <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>
                           {t("messages.jsonl 保存对话，tasks.json/pending.json 保存任务与待审批，memory.md 保存长期记忆，routines.json 保存例行，settings.json 保存配置。没有 Worker、账号或云端同步。", "messages.jsonl holds the conversation; tasks.json/pending.json hold tasks and approvals; memory.md long-term memory; routines.json routines; settings.json this page. There is no Worker, account or cloud sync.")}
@@ -1042,7 +1085,7 @@ function App() {
                   {showSection("about") ? (
                     <View style={{ gap: 8 }}>
                       <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("关于", "ABOUT")}</Text>
-                      <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: bg, gap: 8 }}>
+                      <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 8 }}>
                         <Text style={{ fontSize: 13.5, fontWeight: "600", color: fg }}>Noop Local v{s()?.version ?? "0.2.0"}</Text>
                         <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>
                           {t("一个进程内的本地 agent：没有后台守护进程、没有 Worker、没有本地 HTTP 服务。模型请求由 Rust 核心直接发出。", "A local agent in one process: no background daemon, no Worker and no local HTTP server. Model requests leave from the Rust core directly.")}

@@ -8,6 +8,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# NSH builds its runner with cargo. A cargo wrapper earlier on PATH can hide the
+# shared target directory and the matching rustc, so prefer rustup's stable.
+if cargo_path="$(rustup which --toolchain stable cargo 2>/dev/null)"; then
+  export PATH="$(dirname "$cargo_path"):$PATH"
+fi
+
 VERSION="$(python3 -c 'import json; print(json.load(open("nsh.json"))["version"])')"
 APP=".nsh/out/Noop Local.app"
 case "$(uname -m)" in
