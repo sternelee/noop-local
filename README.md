@@ -1,0 +1,89 @@
+# Noop Local
+
+Noop's fully local app: an NSH client whose UI is TSX and whose state, settings, history and model calls live in a
+Rust core inside the same process. There is no `noop` daemon, no Cloudflare Worker and no local HTTP server.
+
+## What works
+
+- A local conversation store (`messages.jsonl`) and settings (`settings.json`) under the platform's
+  application-support directory. `NOOP_LOCAL_HOME` overrides the directory (the tests use it).
+- Chat, Tasks, Routines and Settings screens; no command-line configuration.
+- Providers called directly by the Rust core:
+  - `anthropic` (Messages API, `x-api-key` and `anthropic-version`),
+  - `openai` and any OpenAI-compatible endpoint (`/v1/chat/completions`),
+  - `ollama` (`/api/chat`).
+- The API key is kept in `settings.json`, written with mode `0600` on Unix and only sent to the provider the owner
+  chose. That request contains the conversation, memory and any tool/file output sent to the model; nothing else
+  leaves the machine.
+- A failed call or the unconfigured stub is stored as a note, not sent back to the model on the next turn.
+- **Tools** the model asks for with a fenced `tool` block: `read_file`, `list_files` (run at once), `write_file` and
+  `run_shell` (wait for the owner's approval). File-tool paths are confined to the workspace, including through `..`
+  and symlinks; tool output is truncated. The approval card shows the content that will be written, or the full shell
+  command and its working directory. `run_shell` itself is not sandboxed: it runs with the owner's permissions, so the
+  approval is the boundary.
+- A UI that follows `app/`'s shell: a two-column window with a sidebar for decisions, tasks and recent work, a
+  conversation with avatars and day dividers, monospace code blocks, and grouped settings cards.
+- **Tasks** (`T-0001`, …) recorded for every message, with `active` / `waiting` / `done` / `failed`; **approvals**
+  (`P-…`) shown in the chat. The Tasks page shows the waiting status. A failed task has a **Retry** button that sends
+  its message again as a new task. On startup, tasks left `active` (or waiting without an approval) are marked failed
+  with a note, so an interrupted run can be retried instead of staying stuck.
+- While an approval is pending, new messages, routine runs and retries are blocked: there is one approval slot, and a
+  second request must not overwrite it.
+- **Long-term memory** (`memory.md`): owner-edited notes sent to the model as reference with each request, never to a
+  Worker. It is capped at 12,000 characters.
+- **Routines** (`routines.json`): saved prompts the owner runs by hand. Running one sends it as a normal message, so it
+  creates a task and goes through the same agent and approvals. There is no background scheduler.
+
+## Run
+
+```sh
+nsh run                 # this machine (macOS first)
+nsh check               # Rust crate + TypeScript
+bash test.sh             # isolated store, one test file at a time
+```
+
+`test.sh` also runs the Rust unit tests: **26 tests** (14 Rust + 12 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx` and `Pending.test.tsx` drive
+the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
+`-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
+
+## Layout
+
+```text
+App.tsx                    chat, tasks, routines and settings UI
+ext/noop-core/src/lib.rs   local store, memory, routines, tasks, approvals, agent loop
+ext/noop-core/src/providers.rs  Anthropic / OpenAI-compatible / Ollama
+ext/noop-core/src/tools.rs      tool protocol, sandbox, file and shell tools
+nsh.json                   app metadata, theme, network capability
+```
+
+## Data
+
+- macOS: `~/Library/Application Support/NoopLocal/`
+- Linux: `$XDG_DATA_HOME/noop-local/` or `~/.local/share/noop-local/`
+- Windows: `%APPDATA%\NoopLocal\`
+
+`messages.jsonl` is append-only; `settings.json`, `tasks.json`, `pending.json`, `routines.json` and `memory.md` are
+replaced atomically. They are restricted to the owner on Unix.
+
+Clearing the chat asks for confirmation, then removes `messages.jsonl`, `tasks.json` and `pending.json`. Memory,
+routines and settings are kept. The confirmation says this explicitly; there is no undo.
+
+## Not yet
+
+- Streaming responses: NSH's Rust `fetch` returns a whole body, so the UI shows a busy state.
+- Background routines and local notifications: without a daemon, a routine only runs when the owner presses Run.
+- A shell timeout: a hung command keeps the agent busy until the app restarts.
+- Attachments and optional multi-device sync.
+- Signed and notarized release builds: the ad-hoc macOS package and its archive have been built and their signature
+  verified; Developer ID signing and notarization still need credentials and have not been tested.
+- Self-updates: needs a signed update feed and key, so no `updater` source is configured yet.
+
+## Security boundary
+
+`read_file` and `list_files` run without approval and send their contents to the provider. Choose the workspace
+carefully: if it contains `.env`, SSH keys or the app's own data directory, the model can read them. `run_shell` is not
+sandboxed; its approval card shows the command and cwd, but the command can still reach files outside the workspace.
+The API key is stored in `settings.json` in plain text (mode `0600`), not in the system keychain.
+
+The Rust request API is the seam where the next parts land.

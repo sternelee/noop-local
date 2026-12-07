@@ -1,0 +1,30 @@
+{
+  "name": "Noop Local",
+  "id": "dev.noop.local",
+  "version": "0.2.0",
+  "build": 2,
+  "entry": "App.tsx",
+  "theme": "theme.json",
+  "appearance": "light",
+  "dependencies": {
+    "noop-core": {
+      "path": "ext/noop-core"
+    }
+  },
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "*"
+      ]
+    },
+    "application": true
+  },
+  "icon": "icon.png",
+  "macos": {
+    "infoPlist": {
+      "LSMinimumSystemVersion": "14.0",
+      "LSApplicationCategoryType": "public.app-category.productivity",
+      "NSHumanReadableCopyright": "Copyright 2026 Noop"
+    }
+  }
+}

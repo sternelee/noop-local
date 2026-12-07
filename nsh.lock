@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "noop-core",
+      "version": "0.2.0",
+      "path": "ext/noop-core",
+      "module": "noop-core"
+    }
+  ]
+}

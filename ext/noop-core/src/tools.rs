@@ -1,0 +1,435 @@
+//! The local tools the model may ask for, and the strict text protocol that
+//! asks for them.
+//!
+//! Providers differ in how they expose native function calling, and a local
+//! app should work with all of them. The model is therefore told to answer with
+//! one fenced `tool` block; the core parses it, runs the tool and sends the
+//! result back as a `tool` message. Read-only tools run at once; writes and
+//! shell commands wait for the owner's approval in the UI.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+use crate::Settings;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolCall {
+    pub tool: String,
+    pub args: Value,
+}
+
+/// What the model is told about tools. Kept short: every provider pays for it
+/// on every request.
+pub(crate) fn instructions() -> &'static str {
+    r#"You can use one local tool per reply. To use a tool, reply with only this block:
+
+```tool
+{"tool":"read_file","args":{"path":"README.md"}}
+```
+
+Tools:
+- read_file {"path": "..."}: read a UTF-8 text file inside the workspace.
+- list_files {"path": "..."}: list a directory inside the workspace.
+- write_file {"path": "...", "content": "..."}: create or replace a file. The owner must approve it.
+- run_shell {"command": "...", "cwd": "..."}: run a shell command in the workspace. The owner must approve it.
+
+After a tool runs, its result is sent back and you are asked again. Use another tool block if needed, otherwise answer the owner in plain text. One tool per reply; never invent a tool result."#
+}
+
+pub(crate) fn needs_approval(call: &ToolCall) -> bool {
+    matches!(call.tool.as_str(), "write_file" | "run_shell")
+}
+
+pub(crate) fn summary(call: &ToolCall) -> String {
+    match call.tool.as_str() {
+        "write_file" => {
+            let path = arg(call, "path").unwrap_or("?");
+            let bytes = arg(call, "content").map(str::len).unwrap_or(0);
+            format!("write_file · {path} · {bytes} bytes")
+        }
+        "run_shell" => {
+            let command = arg(call, "command").unwrap_or("?");
+            let cwd = arg(call, "cwd")
+                .filter(|cwd| !cwd.trim().is_empty())
+                .unwrap_or(".");
+            format!("run_shell · {command} · cwd {cwd}")
+        }
+        "read_file" => format!("read_file · {}", arg(call, "path").unwrap_or("?")),
+        "list_files" => format!("list_files · {}", arg(call, "path").unwrap_or(".")),
+        other => other.to_owned(),
+    }
+}
+
+/// Splits a model reply into the text to show and, when present, the tool it
+/// asked for. The block is removed from the text shown to the owner.
+pub(crate) fn parse(reply: &str) -> (String, Option<ToolCall>) {
+    let mut text = reply.to_owned();
+    for (start, end, content) in blocks(reply) {
+        let body = content
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(content);
+        if let Some(call) = object(body).or_else(|| object(content)) {
+            text.replace_range(start..end, "");
+            return (text.trim().to_owned(), Some(call));
+        }
+    }
+    if let Some(call) = object(reply) {
+        return (String::new(), Some(call));
+    }
+    (reply.trim().to_owned(), None)
+}
+
+/// The `(start, end, content)` of every fenced block.
+fn blocks(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[at..].find("```") {
+        let start = at + found;
+        let content_start = start + 3;
+        let Some(close) = text[content_start..].find("```") else {
+            break;
+        };
+        let end = content_start + close + 3;
+        out.push((start, end, &text[content_start..content_start + close]));
+        at = end;
+    }
+    out
+}
+
+fn object(text: &str) -> Option<ToolCall> {
+    let text = text.trim();
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let tool = value.get("tool")?.as_str()?.trim();
+    if tool.is_empty() {
+        return None;
+    }
+    Some(ToolCall {
+        tool: tool.to_owned(),
+        args: value
+            .get("args")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default())),
+    })
+}
+
+fn arg<'a>(call: &'a ToolCall, name: &str) -> Option<&'a str> {
+    call.args.get(name).and_then(Value::as_str)
+}
+
+pub(crate) fn workspace(settings: &Settings) -> PathBuf {
+    let path = settings.workspace.trim();
+    if path.is_empty() {
+        crate::home_dir().join("NoopLocal")
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+pub(crate) fn execute(settings: &Settings, call: &ToolCall) -> Result<String, String> {
+    let root = workspace(settings);
+    fs::create_dir_all(&root)
+        .map_err(|e| format!("cannot create workspace {}: {e}", root.display()))?;
+    match call.tool.as_str() {
+        "read_file" => read_file(&root, arg(call, "path").unwrap_or("")),
+        "list_files" => list_files(&root, arg(call, "path").unwrap_or(".")),
+        "write_file" => write_file(&root, call),
+        "run_shell" => run_shell(&root, call),
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+fn read_file(root: &Path, path: &str) -> Result<String, String> {
+    let full = resolve(root, path, false)?;
+    let bytes = fs::read(&full).map_err(|e| format!("cannot read {}: {e}", full.display()))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", full.display()))?;
+    Ok(truncate(text, 64_000))
+}
+
+fn list_files(root: &Path, path: &str) -> Result<String, String> {
+    let full = resolve(root, path, false)?;
+    let mut entries = fs::read_dir(&full)
+        .map_err(|e| format!("cannot list {}: {e}", full.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    if entries.is_empty() {
+        return Ok("(empty)".to_owned());
+    }
+    let total = entries.len();
+    entries.truncate(200);
+    let mut out = entries.join("\n");
+    if total > 200 {
+        out.push_str(&format!("\n… {} more", total - 200));
+    }
+    Ok(out)
+}
+
+fn write_file(root: &Path, call: &ToolCall) -> Result<String, String> {
+    let path = arg(call, "path").unwrap_or("");
+    let content = arg(call, "content").ok_or_else(|| "write_file needs content".to_owned())?;
+    let full = resolve(root, path, true)?;
+    fs::write(&full, content).map_err(|e| format!("cannot write {}: {e}", full.display()))?;
+    Ok(format!("wrote {} bytes to {path}", content.len()))
+}
+
+fn run_shell(root: &Path, call: &ToolCall) -> Result<String, String> {
+    let command = arg(call, "command")
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| "run_shell needs a command".to_owned())?;
+    let cwd = match arg(call, "cwd").filter(|c| !c.trim().is_empty()) {
+        Some(cwd) => resolve(root, cwd, false)?,
+        None => root.to_path_buf(),
+    };
+    #[cfg(windows)]
+    let mut child = {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(command);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
+    };
+    let output = child
+        .current_dir(&cwd)
+        .output()
+        .map_err(|e| format!("cannot run the command: {e}"))?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&output.stdout));
+    if !output.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    if text.trim().is_empty() {
+        text = "(no output)".to_owned();
+    }
+    let status = output
+        .status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".to_owned());
+    Ok(truncate(format!("exit {status}\n{text}"), 16_000))
+}
+
+fn truncate(mut text: String, limit: usize) -> String {
+    if text.chars().count() > limit {
+        text = text.chars().take(limit).collect::<String>();
+        text.push_str("\n… (truncated)");
+    }
+    text
+}
+
+/// Resolves a path inside the workspace, refusing anything that escapes it
+/// through `..`, an absolute path or a symlink. The workspace itself may not
+/// exist yet for a write; its parents are created only when `create_parent` is
+/// set.
+fn resolve(root: &Path, path: &str, create_parent: bool) -> Result<PathBuf, String> {
+    let root = fs::canonicalize(root)
+        .map_err(|e| format!("cannot open workspace {}: {e}", root.display()))?;
+    if path.trim().is_empty() {
+        return Err("a path is required".to_owned());
+    }
+    let candidate = clean(if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        root.join(path)
+    });
+    if !candidate.starts_with(&root) {
+        return Err(format!("path escapes the workspace: {path}"));
+    }
+    if candidate == root {
+        return Ok(root);
+    }
+    let parent = candidate.parent().unwrap_or(&root);
+    if create_parent {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let parent =
+        fs::canonicalize(parent).map_err(|e| format!("cannot open {}: {e}", parent.display()))?;
+    if !parent.starts_with(&root) {
+        return Err(format!("path escapes the workspace: {path}"));
+    }
+    let full = parent.join(
+        candidate
+            .file_name()
+            .ok_or_else(|| format!("invalid path: {path}"))?,
+    );
+    if full.exists() {
+        let real =
+            fs::canonicalize(&full).map_err(|e| format!("cannot open {}: {e}", full.display()))?;
+        if !real.starts_with(&root) {
+            return Err(format!("path escapes the workspace through a link: {path}"));
+        }
+    }
+    Ok(full)
+}
+
+fn clean(path: PathBuf) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "noop-tools-{name}-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settings(workspace: &Path) -> Settings {
+        Settings {
+            workspace: workspace.display().to_string(),
+            ..Settings::default()
+        }
+    }
+
+    fn call(tool: &str, args: Value) -> ToolCall {
+        ToolCall {
+            tool: tool.to_owned(),
+            args,
+        }
+    }
+
+    #[test]
+    fn parses_a_fenced_tool_block() {
+        let reply = "I will look.\n\n```tool\n{\"tool\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}\n```\n";
+        let (text, call) = parse(reply);
+        assert_eq!(text, "I will look.");
+        assert_eq!(call.unwrap().tool, "read_file");
+    }
+
+    #[test]
+    fn parses_a_bare_object() {
+        let (text, call) = parse(r#"{"tool":"list_files","args":{"path":"."}}"#);
+        assert_eq!(text, "");
+        assert_eq!(call.unwrap().tool, "list_files");
+    }
+
+    #[test]
+    fn writes_reads_and_lists() {
+        let dir = temp_dir("files");
+        let settings = settings(&dir);
+        execute(
+            &settings,
+            &call(
+                "write_file",
+                serde_json::json!({"path":"src/a.txt","content":"hello"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.join("src/a.txt")).unwrap(), "hello");
+        assert_eq!(
+            execute(
+                &settings,
+                &call("read_file", serde_json::json!({"path":"src/a.txt"}))
+            )
+            .unwrap(),
+            "hello"
+        );
+        let listing = execute(
+            &settings,
+            &call("list_files", serde_json::json!({"path":"src"})),
+        )
+        .unwrap();
+        assert_eq!(listing, "a.txt");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_paths_outside_the_workspace() {
+        let dir = temp_dir("escape");
+        let settings = settings(&dir);
+        assert!(
+            execute(
+                &settings,
+                &call("read_file", serde_json::json!({"path":"../secret"}))
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &settings,
+                &call("read_file", serde_json::json!({"path":"/etc/passwd"}))
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn runs_a_shell_command_in_the_workspace() {
+        let dir = temp_dir("shell");
+        let settings = settings(&dir);
+        let output = execute(
+            &settings,
+            &call("run_shell", serde_json::json!({"command":"printf hi"})),
+        )
+        .unwrap();
+        assert!(output.contains("hi"));
+        assert!(output.contains("exit 0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn writes_and_shell_need_approval() {
+        assert!(needs_approval(&call("write_file", serde_json::json!({}))));
+        assert!(needs_approval(&call("run_shell", serde_json::json!({}))));
+        assert!(!needs_approval(&call("read_file", serde_json::json!({}))));
+    }
+
+    #[test]
+    fn approval_summaries_show_write_size_and_shell_cwd() {
+        let write = summary(&call(
+            "write_file",
+            serde_json::json!({"path":"a.txt","content":"abc"}),
+        ));
+        assert!(write.contains("a.txt"));
+        assert!(write.contains("3 bytes"));
+
+        let shell = summary(&call(
+            "run_shell",
+            serde_json::json!({"command":"ls","cwd":"src"}),
+        ));
+        assert!(shell.contains("ls"));
+        assert!(shell.contains("cwd src"));
+    }
+}
