@@ -35,12 +35,16 @@ Tools:
 - list_files {"path": "..."}: list a directory inside the workspace.
 - write_file {"path": "...", "content": "..."}: create or replace a file. The owner must approve it.
 - run_shell {"command": "...", "cwd": "..."}: run a shell command in the workspace. The owner must approve it.
+- open_pull_request {"title": "...", "body": "...", "base": "...", "draft": false}: open a GitHub pull request from the current branch with the `gh` CLI. The owner must approve it.
 
 After a tool runs, its result is sent back and you are asked again. Use another tool block if needed, otherwise answer the owner in plain text. One tool per reply; never invent a tool result."#
 }
 
 pub(crate) fn needs_approval(call: &ToolCall) -> bool {
-    matches!(call.tool.as_str(), "write_file" | "run_shell")
+    matches!(
+        call.tool.as_str(),
+        "write_file" | "run_shell" | "open_pull_request"
+    )
 }
 
 pub(crate) fn summary(call: &ToolCall) -> String {
@@ -56,6 +60,9 @@ pub(crate) fn summary(call: &ToolCall) -> String {
                 .filter(|cwd| !cwd.trim().is_empty())
                 .unwrap_or(".");
             format!("run_shell · {command} · cwd {cwd}")
+        }
+        "open_pull_request" => {
+            format!("open_pull_request · {}", arg(call, "title").unwrap_or("?"))
         }
         "read_file" => format!("read_file · {}", arg(call, "path").unwrap_or("?")),
         "list_files" => format!("list_files · {}", arg(call, "path").unwrap_or(".")),
@@ -143,6 +150,7 @@ pub(crate) fn execute(settings: &Settings, call: &ToolCall) -> Result<String, St
         "list_files" => list_files(&root, arg(call, "path").unwrap_or(".")),
         "write_file" => write_file(&root, call),
         "run_shell" => run_shell(&root, call),
+        "open_pull_request" => open_pull_request(&root, call),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -188,6 +196,69 @@ fn write_file(root: &Path, call: &ToolCall) -> Result<String, String> {
     let full = resolve(root, path, true)?;
     fs::write(&full, content).map_err(|e| format!("cannot write {}: {e}", full.display()))?;
     Ok(format!("wrote {} bytes to {path}", content.len()))
+}
+
+/// The first GitHub pull-request URL in text, with common trailing
+/// punctuation removed. `gh pr create` prints one on success.
+pub(crate) fn pull_request_url(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|word| {
+        let url = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+            )
+        });
+        if url.starts_with("https://github.com/") && url.contains("/pull/") {
+            Some(url.to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn open_pull_request(root: &Path, call: &ToolCall) -> Result<String, String> {
+    let title = arg(call, "title")
+        .filter(|title| !title.trim().is_empty())
+        .ok_or_else(|| "open_pull_request needs a title".to_owned())?;
+    let body = arg(call, "body").unwrap_or("");
+    let base = arg(call, "base").unwrap_or("");
+    let draft = call
+        .args
+        .get("draft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let gh = crate::providers::find_cli("gh")?;
+    let mut command = Command::new(gh);
+    command.args(["pr", "create", "--title", title, "--body", body]);
+    if !base.trim().is_empty() {
+        command.arg("--base").arg(base.trim());
+    }
+    if draft {
+        command.arg("--draft");
+    }
+    let output = command
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run gh: {e}"))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        let detail = truncate(text.trim().to_owned(), 2_000);
+        return Err(if detail.is_empty() {
+            "gh pr create failed".to_owned()
+        } else {
+            format!("gh pr create failed: {detail}")
+        });
+    }
+    if let Some(url) = pull_request_url(&text) {
+        return Ok(format!("opened pull request {url}"));
+    }
+    Ok(truncate(text.trim().to_owned(), 2_000))
 }
 
 fn run_shell(root: &Path, call: &ToolCall) -> Result<String, String> {
@@ -414,6 +485,29 @@ mod tests {
         assert!(needs_approval(&call("write_file", serde_json::json!({}))));
         assert!(needs_approval(&call("run_shell", serde_json::json!({}))));
         assert!(!needs_approval(&call("read_file", serde_json::json!({}))));
+    }
+
+    #[test]
+    fn pull_requests_need_approval_and_show_their_title() {
+        let call = call(
+            "open_pull_request",
+            serde_json::json!({"title": "Fix login", "body": "Details"}),
+        );
+        assert!(needs_approval(&call));
+        assert_eq!(summary(&call), "open_pull_request · Fix login");
+    }
+
+    #[test]
+    fn pulls_the_first_github_pr_url_out_of_gh_output() {
+        assert_eq!(
+            pull_request_url("https://github.com/acme/app/pull/42\n"),
+            Some("https://github.com/acme/app/pull/42".to_owned())
+        );
+        assert_eq!(
+            pull_request_url("opened (https://github.com/acme/app/pull/7)."),
+            Some("https://github.com/acme/app/pull/7".to_owned())
+        );
+        assert_eq!(pull_request_url("no pull request here"), None);
     }
 
     #[test]

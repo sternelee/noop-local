@@ -13,7 +13,7 @@ import { Local } from "noop-core";
 
 type Role = "user" | "assistant" | "system" | "tool";
 type Message = { id: string; ts: number; role: Role; text: string; task?: string };
-type Task = { id: string; title: string; status: "active" | "waiting" | "done" | "failed" | string; created: number; updated: number };
+type Task = { id: string; title: string; status: "active" | "waiting" | "done" | "failed" | string; created: number; updated: number; pr?: string };
 type Pending = { id: string; task: string; tool: string; args: Record<string, unknown>; summary: string; created: number };
 type Routine = { id: string; name: string; prompt: string; updated: number };
 type Settings = { display_name: string; workspace: string; provider: string; model: string; api_base: string; api_key: string; locale: string };
@@ -55,6 +55,25 @@ function blocksOf(text: string): Block[] {
   flush();
   return blocks;
 }
+
+const PROVIDER_CHOICES = [
+  { id: "anthropic", label: "Anthropic" },
+  { id: "openai", label: "OpenAI" },
+  { id: "ollama", label: "Ollama" },
+  { id: "claude-code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+] as const;
+
+const isCliProvider = (provider?: string) =>
+  ["claude-code", "codex"].includes((provider ?? "").trim().toLowerCase());
+
+/** `claude` is the HTTP Anthropic alias, so show it as Anthropic in the picker. */
+const providerChoice = (provider?: string) => {
+  const value = (provider ?? "").trim().toLowerCase();
+  return value === "claude" ? "anthropic" : value;
+};
+
+const prNumber = (url?: string) => url?.match(/\/pull\/(\d+)/)?.[1] ?? "";
 
 const ICONS = {
   chat: MessageCircle,
@@ -339,7 +358,7 @@ function App() {
       : t("概览", "Overview");
 
   const settingsSubtitle = () =>
-    settingsSection() === "model" ? t("选择谁来回复，以及用哪个 API。", "Choose who replies, and through which API.")
+    settingsSection() === "model" ? t("选择谁来回复：API Provider，或本机已登录的 CLI。", "Choose who replies: an API provider or a CLI already logged in here.")
       : settingsSection() === "workspace" ? t("agent 的文件工具以这里为根；shell 命令需要你逐次批准。", "The agent's file tools use this root; shell commands need your approval each time.")
       : settingsSection() === "memory" ? t("每次请求都会带上这些参考信息。", "These notes travel with every request as reference.")
       : settingsSection() === "data" ? t("数据保存在本机；没有账号或云端同步；模型请求会发给你选择的 Provider。", "Data is stored here; no account or cloud sync; model requests go to the provider you choose.")
@@ -914,6 +933,11 @@ function App() {
                               <Text style={{ fontSize: 10.5, color: muted }}>{clock(task.updated)}</Text>
                             </View>
                             <Text style={{ fontSize: 13.5, color: fg, lineHeight: 19 }}>{task.title}</Text>
+                            {task.pr ? (
+                              <View testID={`task-pr-${task.id}`} selectable style={{ alignSelf: "flex-start", maxWidth: "100%", marginTop: 3, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, backgroundColor: token("info-tint") }}>
+                                <Text style={{ fontSize: 10.5, fontWeight: "600", color: token("info"), numberOfLines: 1 }}>{`PR #${prNumber(task.pr)} · ${task.pr}`}</Text>
+                              </View>
+                            ) : null}
                             {task.status === "failed" ? (
                               <View style={{ flexDirection: "row", marginTop: 4 }}>
                                 <Button label={t("重试", "Retry")} onPress={() => void retryTask(task.id)} disabled={busy() || !!s()?.pending} testID={`retry-${task.id}`} />
@@ -1010,7 +1034,7 @@ function App() {
 
                   {showSection("workspace") ? (
                     <View style={{ gap: 8 }}>
-                      <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("工作区", "WORKSPACE")}</Text>
+                      <Text style={{ fontSize: 14.5, fontWeight: "600", color: fg }}>{t("工作区", "WORKSPACE")}</Text>
                       <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 14 }}>
                         <Field label={t("你的名字", "Your name")} testID="setting-name" value={settings()?.display_name ?? ""} onChange={(v) => patch("display_name", v)} />
                         <Field
@@ -1027,32 +1051,69 @@ function App() {
 
                   {showSection("model") ? (
                     <View style={{ gap: 8 }}>
-                      <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("模型", "MODEL")}</Text>
+                      <Text style={{ fontSize: 14.5, fontWeight: "600", color: fg }}>{t("模型", "MODEL")}</Text>
                       <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 14 }}>
                         <Field
                           label={t("模型 Provider", "Model provider")} testID="setting-provider"
                           value={settings()?.provider ?? ""}
-                          placeholder="anthropic / openai / ollama"
-                          hint={t("anthropic / openai / ollama；其他名称按 OpenAI 兼容接口处理。", "anthropic / openai / ollama; any other name uses the OpenAI-compatible API.")}
+                          placeholder="anthropic / openai / ollama / claude-code / codex"
+                          hint={t("API Provider，或本机已登录的 Claude Code / Codex CLI。其他名称按 OpenAI 兼容接口处理。", "An API provider, or the Claude Code / Codex CLI already logged in on this Mac. Any other name uses the OpenAI-compatible API.")}
                           onChange={(v) => patch("provider", v)}
                         />
-                        <Field label={t("模型", "Model")} testID="setting-model" value={settings()?.model ?? ""} placeholder="claude-sonnet-4-5" onChange={(v) => patch("model", v)} />
-                        <Field label={t("API Base（可选）", "API base (optional)")} testID="setting-api-base" value={settings()?.api_base ?? ""} placeholder="https://api.anthropic.com" onChange={(v) => patch("api_base", v)} />
+                        <View style={{ gap: 7 }}>
+                          <Text style={{ fontSize: 11.5, color: muted }}>{t("快速选择", "Quick pick")}</Text>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                            <Each of={PROVIDER_CHOICES} key={(choice) => choice.id}>
+                              {(item) => {
+                                const choice = item();
+                                const active = providerChoice(settings()?.provider) === choice.id;
+                                return (
+                                  <View
+                                    role="button"
+                                    testID={`provider-${choice.id}`}
+                                    accessibilityLabel={choice.label}
+                                    onPress={() => patch("provider", choice.id)}
+                                    hoverStyle={{ opacity: 0.86 }}
+                                    activeStyle={{ opacity: 0.7 }}
+                                    style={{ minHeight: 30, justifyContent: "center", paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: active ? primary : line, backgroundColor: active ? primary : field }}
+                                  >
+                                    <Text style={{ fontSize: 12, fontWeight: "500", color: active ? onPrimary : fg }}>{choice.label}</Text>
+                                  </View>
+                                );
+                              }}
+                            </Each>
+                          </View>
+                        </View>
                         <Field
-                          label={t("API Key", "API key")} testID="setting-api-key"
-                          value={settings()?.api_key ?? ""}
-                          placeholder={t("只保存在本机", "Kept on this machine only")}
-                          masked
-                          hint={t("写入 settings.json（Unix 上权限 0600），只在请求你选择的 Provider 时发送。", "Written to settings.json (0600 on Unix) and sent only to the provider you choose.")}
-                          onChange={(v) => patch("api_key", v)}
+                          label={isCliProvider(settings()?.provider) ? t("模型（可选）", "Model (optional)") : t("模型", "Model")}
+                          testID="setting-model"
+                          value={settings()?.model ?? ""}
+                          placeholder={providerChoice(settings()?.provider) === "codex" ? "gpt-5-codex" : providerChoice(settings()?.provider) === "claude-code" ? "sonnet" : "claude-sonnet-4-5"}
+                          onChange={(v) => patch("model", v)}
                         />
+                        {isCliProvider(settings()?.provider) ? (
+                          <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>
+                            {t("使用本机已登录的 CLI，不保存 API Key。CLI 只负责生成文字，读写文件与命令仍走 local 的审批。", "Uses the CLI already logged in on this Mac; no API key is stored. The CLI only writes text; file and shell actions still use local approvals.")}
+                          </Text>
+                        ) : null}
+                        <View style={{ display: isCliProvider(settings()?.provider) ? "none" : "flex", gap: 14 }}>
+                          <Field label={t("API Base（可选）", "API base (optional)")} testID="setting-api-base" value={settings()?.api_base ?? ""} placeholder="https://api.anthropic.com" onChange={(v) => patch("api_base", v)} />
+                          <Field
+                            label={t("API Key", "API key")} testID="setting-api-key"
+                            value={settings()?.api_key ?? ""}
+                            placeholder={t("只保存在本机", "Kept on this machine only")}
+                            masked
+                            hint={t("写入 settings.json（Unix 上权限 0600），只在请求你选择的 Provider 时发送。", "Written to settings.json (0600 on Unix) and sent only to the provider you choose.")}
+                            onChange={(v) => patch("api_key", v)}
+                          />
+                        </View>
                       </View>
                     </View>
                   ) : null}
 
                   {showSection("memory") ? (
                     <View style={{ gap: 8 }}>
-                      <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("长期记忆", "MEMORY")}</Text>
+                      <Text style={{ fontSize: 14.5, fontWeight: "600", color: fg }}>{t("长期记忆", "MEMORY")}</Text>
                       <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset }}>
                         <Field
                           label={t("Noop 应该记住什么", "What Noop should remember")} testID="setting-memory"
@@ -1068,7 +1129,7 @@ function App() {
 
                   {showSection("data") ? (
                     <View style={{ gap: 8 }}>
-                      <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("本地数据", "LOCAL DATA")}</Text>
+                      <Text style={{ fontSize: 14.5, fontWeight: "600", color: fg }}>{t("本地数据", "LOCAL DATA")}</Text>
                       <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 8 }}>
                         <View selectable><Text style={{ fontSize: 12, color: muted, lineHeight: 18 }}>{s()?.dataDir ?? "…"}</Text></View>
                         <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>
@@ -1084,7 +1145,7 @@ function App() {
 
                   {showSection("about") ? (
                     <View style={{ gap: 8 }}>
-                      <Text style={{ fontSize: 11, fontWeight: "600", color: faint, letterSpacing: 0.5 }}>{t("关于", "ABOUT")}</Text>
+                      <Text style={{ fontSize: 14.5, fontWeight: "600", color: fg }}>{t("关于", "ABOUT")}</Text>
                       <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 8 }}>
                         <Text style={{ fontSize: 13.5, fontWeight: "600", color: fg }}>Noop Local v{s()?.version ?? "0.2.0"}</Text>
                         <Text style={{ fontSize: 11.5, color: muted, lineHeight: 17 }}>

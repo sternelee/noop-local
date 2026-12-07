@@ -78,3 +78,24 @@ test("the Anthropic path sends its key header and reads text blocks", async () =
   expect(request?.headers["anthropic-version"]).toBe("2023-06-01");
   expect(request?.body).toContain('"system"');
 });
+
+test("provider choices expose Claude Code and Codex and hide API keys for CLIs", async () => {
+  const app = await open("./App.tsx");
+  await app.press("id:nav-settings");
+  await app.waitFor("id:setting-provider");
+
+  for (const id of ["provider-anthropic", "provider-openai", "provider-ollama", "provider-claude-code", "provider-codex"]) {
+    expect(app.shows(`id:${id}`)).toBe(true);
+  }
+
+  await app.press("id:provider-claude-code");
+  await app.waitUntil(() => !app.shows("id:setting-api-key"));
+  expect(app.texts()).toContain("Claude Code");
+  expect(app.texts().some((text) => text.includes("CLI"))).toBe(true);
+
+  await app.press("id:provider-codex");
+  await app.waitFor("id:provider-codex");
+
+  await app.press("id:provider-anthropic");
+  await app.waitFor("id:setting-api-key");
+});

@@ -11,16 +11,18 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
 - Providers called directly by the Rust core:
   - `anthropic` (Messages API, `x-api-key` and `anthropic-version`),
   - `openai` and any OpenAI-compatible endpoint (`/v1/chat/completions`),
-  - `ollama` (`/api/chat`).
+  - `ollama` (`/api/chat`),
+  - `claude-code` and `codex`, which run the matching CLI already logged in on this Mac and return its text.
 - The API key is kept in `settings.json`, written with mode `0600` on Unix and only sent to the provider the owner
   chose. That request contains the conversation, memory and any tool/file output sent to the model; nothing else
   leaves the machine.
 - A failed call or the unconfigured stub is stored as a note, not sent back to the model on the next turn.
-- **Tools** the model asks for with a fenced `tool` block: `read_file`, `list_files` (run at once), `write_file` and
-  `run_shell` (wait for the owner's approval). File-tool paths are confined to the workspace, including through `..`
+- **Tools** the model asks for with a fenced `tool` block: `read_file`, `list_files` (run at once), `write_file`,
+  `run_shell` and `open_pull_request` (wait for the owner's approval). File-tool paths are confined to the workspace, including through `..`
   and symlinks; tool output is truncated. The approval card shows the content that will be written, or the full shell
   command and its working directory. `run_shell` itself is not sandboxed: it runs with the owner's permissions, so the
-  approval is the boundary.
+  approval is the boundary. `open_pull_request` runs `gh pr create` in the workspace after approval and records the
+  returned GitHub URL on the task, so the Tasks page shows a `PR #42` chip.
 - A UI that follows `app/`'s shell: a two-column window with a sidebar for decisions, tasks and recent work, a
   conversation with avatars and day dividers, monospace code blocks, and grouped settings cards.
 - **Tasks** (`T-0001`, …) recorded for every message, with `active` / `waiting` / `done` / `failed`; **approvals**
@@ -42,7 +44,7 @@ nsh check               # Rust crate + TypeScript
 bash test.sh             # isolated store, one test file at a time
 ```
 
-`test.sh` also runs the Rust unit tests: **26 tests** (14 Rust + 12 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+`test.sh` also runs the Rust unit tests: **31 tests** (18 Rust + 13 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
 `Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx` and `Pending.test.tsx` drive
 the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
@@ -52,7 +54,7 @@ the real UI with the headless runner's network stub, so no API key or external n
 ```text
 App.tsx                    chat, tasks, routines and settings UI
 ext/noop-core/src/lib.rs   local store, memory, routines, tasks, approvals, agent loop
-ext/noop-core/src/providers.rs  Anthropic / OpenAI-compatible / Ollama
+ext/noop-core/src/providers.rs  Anthropic / OpenAI-compatible / Ollama / Claude Code / Codex
 ext/noop-core/src/tools.rs      tool protocol, sandbox, file and shell tools
 nsh.json                   app metadata, theme, network capability
 ```
@@ -73,8 +75,11 @@ routines and settings are kept. The confirmation says this explicitly; there is 
 
 - Streaming responses: NSH's Rust `fetch` returns a whole body, so the UI shows a busy state.
 - Background routines and local notifications: without a daemon, a routine only runs when the owner presses Run.
-- A shell timeout: a hung command keeps the agent busy until the app restarts.
+- A shell timeout: a hung command keeps the agent busy until the app restarts. The Claude Code / Codex and `gh` calls
+  have no timeout either.
 - Attachments and optional multi-device sync.
+- Automatic branch creation or pushing for `open_pull_request`: the branch must already exist and `gh` must be logged
+  in. The tool only creates the pull request after approval.
 - Signed and notarized release builds: the ad-hoc macOS package and its archive have been built and their signature
   verified; Developer ID signing and notarization still need credentials and have not been tested.
 - Self-updates: needs a signed update feed and key, so no `updater` source is configured yet.
@@ -85,5 +90,8 @@ routines and settings are kept. The confirmation says this explicitly; there is 
 carefully: if it contains `.env`, SSH keys or the app's own data directory, the model can read them. `run_shell` is not
 sandboxed; its approval card shows the command and cwd, but the command can still reach files outside the workspace.
 The API key is stored in `settings.json` in plain text (mode `0600`), not in the system keychain.
+`claude-code` and `codex` use the CLI's own login and settings; the local app does not store their credentials, and the
+prompt is sent by the CLI. They are invoked with tools disabled/read-only so file writes and shell commands still go
+through local approvals. `open_pull_request` uses the owner's `gh` login and the workspace's git remote.
 
 The Rust request API is the seam where the next parts land.

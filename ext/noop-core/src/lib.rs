@@ -127,6 +127,10 @@ pub(crate) struct Task {
     pub status: String,
     pub created: u64,
     pub updated: u64,
+    /// The pull request opened for this task, when the agent used
+    /// `open_pull_request`. Older stores have no field.
+    #[serde(default)]
+    pub pr: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,11 +332,38 @@ fn create_task(root: &Path, title: String) -> Task {
         status: "active".to_owned(),
         created: now_ms(),
         updated: now_ms(),
+        pr: String::new(),
     };
     let mut all = tasks;
     all.push(task.clone());
     let _ = save_tasks(root, &all);
     task
+}
+
+fn set_task_pr(root: &Path, id: &str, url: &str) -> Result<(), String> {
+    let mut tasks = load_tasks(root);
+    if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
+        task.pr = url.to_owned();
+        task.updated = now_ms();
+        save_tasks(root, &tasks)?;
+    }
+    Ok(())
+}
+
+/// Records a PR opened by the agent against the task that asked for it.
+fn record_task_pr(
+    root: &Path,
+    task: &str,
+    call: &tools::ToolCall,
+    result: &str,
+) -> Result<(), String> {
+    if call.tool != "open_pull_request" {
+        return Ok(());
+    }
+    if let Some(url) = tools::pull_request_url(result) {
+        set_task_pr(root, task, &url)?;
+    }
+    Ok(())
 }
 
 fn set_task_status(root: &Path, id: &str, status: &str) -> Result<(), String> {
@@ -600,6 +631,9 @@ async fn run_agent(root: &Path, settings: &Settings, task: &str) -> Result<(), S
             } else {
                 text
             };
+            if let Some(url) = tools::pull_request_url(&shown) {
+                set_task_pr(root, task, &url)?;
+            }
             append_note(root, task, "assistant", &shown)?;
         }
 
@@ -642,6 +676,7 @@ async fn run_agent(root: &Path, settings: &Settings, task: &str) -> Result<(), S
             Err(error) => format!("tool task failed: {error}"),
         };
         let _guard = lock();
+        record_task_pr(root, task, &call, &result)?;
         append_note(
             root,
             task,
@@ -686,7 +721,8 @@ async fn approve_flow(body: String) -> Result<String, String> {
     };
     let result = if approve {
         let settings_for_run = settings.clone();
-        match blocking(move || tools::execute(&settings_for_run, &call)).await {
+        let call_for_run = call.clone();
+        match blocking(move || tools::execute(&settings_for_run, &call_for_run)).await {
             Ok(Ok(text)) => text,
             Ok(Err(error)) => format!("tool error: {error}"),
             Err(error) => format!("tool task failed: {error}"),
@@ -701,6 +737,7 @@ async fn approve_flow(body: String) -> Result<String, String> {
     };
     {
         let _guard = lock();
+        record_task_pr(&root, &pending.task, &call, &result)?;
         append_note(
             &root,
             &pending.task,

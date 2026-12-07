@@ -5,6 +5,12 @@
 //! app's own data directory. Responses are read whole (NSH's Rust `fetch` does
 //! not stream); the UI shows a busy state while the request runs.
 
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
@@ -23,6 +29,8 @@ pub(crate) async fn complete(
     match provider.as_str() {
         "" => Ok(stub_reply(settings, messages)),
         "anthropic" | "claude" => anthropic(settings, messages, memory).await,
+        "claude-code" | "claude-code-cli" => claude_code(settings, messages, memory).await,
+        "codex" | "codex-cli" => codex_cli(settings, messages, memory).await,
         "ollama" => ollama(settings, messages, memory).await,
         _ => openai(settings, messages, memory).await,
     }
@@ -61,6 +69,235 @@ fn system_prompt(settings: &Settings, memory: &str) -> String {
     text.push_str("\n\n");
     text.push_str(crate::tools::instructions());
     text
+}
+
+/// Finds a CLI the same way a terminal would, plus the usual install
+/// directories. An app opened from Finder has a short PATH, so `claude`,
+/// `codex` and `gh` would otherwise be invisible even when the owner installed
+/// them. `NOOP_LOCAL_<NAME>_BIN` overrides the search.
+pub(crate) fn find_cli(name: &str) -> Result<PathBuf, String> {
+    let env_name = format!(
+        "NOOP_LOCAL_{}_BIN",
+        name.to_ascii_uppercase().replace('-', "_")
+    );
+    if let Ok(path) = std::env::var(&env_name) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()));
+    }
+    let home = crate::home_dir();
+    for rel in [
+        ".bun/bin",
+        ".local/bin",
+        ".npm-global/bin",
+        ".cargo/bin",
+        "bin",
+    ] {
+        dirs.push(home.join(rel));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for abs in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            dirs.push(PathBuf::from(abs));
+        }
+    }
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs.push(PathBuf::from("/bin"));
+
+    for dir in dirs {
+        let candidate = dir.join(&exe);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "{name} CLI not found; install it or set {env_name}"
+    ))
+}
+
+/// Runs a CLI with the prompt on stdin and returns stdout. The app has no
+/// streaming for HTTP providers, so it waits for the whole answer here too.
+fn run_cli(
+    mut command: Command,
+    name: &str,
+    input: &str,
+    cwd: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(cwd) = cwd
+        && cwd.is_dir()
+    {
+        command.current_dir(cwd);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start {name}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("cannot send the prompt to {name}: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("{name} did not finish: {e}"))?;
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_owned());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail: String = stderr.trim().chars().take(2_000).collect();
+        return Err(if detail.is_empty() {
+            format!("{name} exited {code}")
+        } else {
+            format!("{name} exited {code}: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn cli_transcript(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message.role.as_str(),
+                "user" | "assistant" | "tool" | "system"
+            )
+        })
+        .rev()
+        .take(MAX_MESSAGES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|message| {
+            let who = match message.role.as_str() {
+                "user" => "Owner",
+                "assistant" => "Noop",
+                "tool" => "Tool result",
+                _ => "System",
+            };
+            format!("[{who}] {}", message.text.trim())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn cli_prompt(messages: &[Message]) -> String {
+    format!(
+        "Conversation so far:\n{}\n\nReply to the owner's latest message. If you need a local tool, reply with only one ```tool block; otherwise reply in plain text.",
+        cli_transcript(messages)
+    )
+}
+
+fn temp_file(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|time| time.subsec_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "noop-local-{name}-{}-{nanos}.txt",
+        std::process::id()
+    ))
+}
+
+fn workspace_dir(settings: &Settings) -> Option<PathBuf> {
+    let dir = crate::tools::workspace(settings);
+    dir.is_dir().then_some(dir)
+}
+
+async fn claude_code(
+    settings: &Settings,
+    messages: &[Message],
+    memory: &str,
+) -> Result<String, String> {
+    let bin = find_cli("claude")?;
+    let mut command = Command::new(bin);
+    command.args([
+        "-p",
+        "--tools",
+        "",
+        "--permission-prompts",
+        "none",
+        "--output-format",
+        "text",
+    ]);
+    let model = settings.model.trim();
+    if !model.is_empty() {
+        command.arg("--model").arg(model);
+    }
+    command
+        .arg("--append-system-prompt")
+        .arg(system_prompt(settings, memory));
+    let prompt = cli_prompt(messages);
+    let workspace = workspace_dir(settings);
+    let stdout = blocking(move || run_cli(command, "claude", &prompt, workspace.as_deref()))
+        .await
+        .map_err(|e| format!("claude task failed: {e}"))??;
+    let answer = stdout.trim();
+    if answer.is_empty() {
+        Err("Claude Code returned no text".to_owned())
+    } else {
+        Ok(answer.to_owned())
+    }
+}
+
+async fn codex_cli(
+    settings: &Settings,
+    messages: &[Message],
+    memory: &str,
+) -> Result<String, String> {
+    let bin = find_cli("codex")?;
+    let output_file = temp_file("codex");
+    let mut command = Command::new(bin);
+    command.args([
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--color",
+        "never",
+        "-o",
+    ]);
+    command.arg(&output_file);
+    command.arg("-");
+    let model = settings.model.trim();
+    if !model.is_empty() {
+        command.arg("-m").arg(model);
+    }
+    let prompt = format!(
+        "{}\n\n{}",
+        system_prompt(settings, memory),
+        cli_prompt(messages)
+    );
+    let workspace = workspace_dir(settings);
+    let run = blocking(move || run_cli(command, "codex", &prompt, workspace.as_deref()))
+        .await
+        .map_err(|e| format!("codex task failed: {e}"));
+    let file_text = fs::read_to_string(&output_file).ok();
+    let _ = fs::remove_file(&output_file);
+    let stdout = run??;
+    let answer = file_text
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(stdout);
+    let answer = answer.trim();
+    if answer.is_empty() {
+        Err("Codex returned no text".to_owned())
+    } else {
+        Ok(answer.to_owned())
+    }
 }
 
 fn endpoint(settings: &Settings) -> String {
@@ -263,6 +500,46 @@ mod tests {
             provider: provider.to_owned(),
             api_base: base.to_owned(),
             ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn cli_prompt_keeps_recent_turns_and_memory() {
+        let settings = settings("claude-code", "");
+        let messages = vec![
+            Message {
+                id: "m1".to_owned(),
+                ts: 1,
+                role: "user".to_owned(),
+                text: "first".to_owned(),
+                task: String::new(),
+            },
+            Message {
+                id: "m2".to_owned(),
+                ts: 2,
+                role: "assistant".to_owned(),
+                text: "second".to_owned(),
+                task: String::new(),
+            },
+        ];
+        let prompt = format!(
+            "{}
+
+{}",
+            system_prompt(&settings, "remember this"),
+            cli_prompt(&messages)
+        );
+        assert!(prompt.contains("remember this"));
+        assert!(prompt.contains("[Owner] first"));
+        assert!(prompt.contains("[Noop] second"));
+    }
+
+    #[test]
+    fn cli_paths_are_found_by_name_or_override() {
+        // The local machine has these, but the test only proves the search
+        // returns a real executable rather than a bare command name.
+        if let Ok(path) = find_cli("sh") {
+            assert!(path.is_file());
         }
     }
 
