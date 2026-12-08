@@ -142,3 +142,96 @@ test("a write approval shows its content and runs after approval", async () => {
   const after = JSON.parse(await Local.request("/state", "{}"));
   expect(after.tasks[0].status).toBe("done");
 });
+
+test("a youtrack_issue tool reads the ticket and the result reaches the model", async () => {
+  let turn = 0;
+  const app = await open("./App.tsx", {
+    network: {
+      "POST https://mock.local/v1/chat/completions": () => {
+        turn += 1;
+        return {
+          body: {
+            choices: [{
+              message: {
+                role: "assistant",
+                content: turn === 1
+                  ? '```tool\n{"tool":"youtrack_issue","args":{"id":"WATI-123"}}\n```'
+                  : "Ticket read complete.",
+              },
+            }],
+          },
+        };
+      },
+      // The issue request carries its fields in the query string.
+      "GET https://mock.local/api/issues/WATI-123?*": {
+        body: {
+          idReadable: "WATI-123",
+          summary: "Fix the login page",
+          description: "The login page breaks on mobile.",
+          updated: "2026-01-02T03:04:05.000",
+          project: { shortName: "WATI", name: "WaTI" },
+          reporter: { fullName: "Jane Doe" },
+          customFields: [{ name: "State", value: { name: "1. Open" } }],
+          comments: [],
+        },
+      },
+    },
+  });
+  const state = JSON.parse(await Local.request("/state", "{}"));
+  await configure(app, `${state.dataDir}/workspace`);
+  await Local.request("/settings", JSON.stringify({ youtrack_url: "https://mock.local", youtrack_token: "test-token" }));
+
+  await app.press("id:nav-chat");
+  await app.type("id:composer", "read my ticket");
+  await app.press("id:send");
+  await app.waitUntil(() => app.texts().includes("Ticket read complete."));
+
+  expect(app.texts().some((text) => text.includes("WATI-123") && text.includes("Fix the login page"))).toBe(true);
+  const read = app.requests().find((r) => r.url.startsWith("https://mock.local/api/issues/WATI-123"));
+  expect(read?.headers["authorization"]).toBe("Bearer test-token");
+  const second = app.requests().filter((r) => r.url === "https://mock.local/v1/chat/completions")[1];
+  expect(second?.body).toContain("Fix the login page");
+});
+
+test("a youtrack_comment shows its text, waits for approval, and posts with the token", async () => {
+  let turn = 0;
+  const app = await open("./App.tsx", {
+    network: {
+      "POST https://mock.local/v1/chat/completions": () => {
+        turn += 1;
+        return {
+          body: {
+            choices: [{
+              message: {
+                role: "assistant",
+                content: turn === 1
+                  ? '```tool\n{"tool":"youtrack_comment","args":{"id":"WATI-123","text":"PR opened: https://github.com/acme/app/pull/9"}}\n```'
+                  : "Comment posted.",
+              },
+            }],
+          },
+        };
+      },
+      "POST https://mock.local/api/issues/WATI-123/comments": {
+        body: { id: "42", text: "PR opened: https://github.com/acme/app/pull/9" },
+      },
+    },
+  });
+  const state = JSON.parse(await Local.request("/state", "{}"));
+  await configure(app, `${state.dataDir}/workspace`);
+  await Local.request("/settings", JSON.stringify({ youtrack_url: "https://mock.local", youtrack_token: "test-token" }));
+
+  await app.press("id:nav-chat");
+  await app.type("id:composer", "post an update");
+  await app.press("id:send");
+  await app.waitFor("id:pending-approval");
+  await app.waitFor("id:pending-content");
+  expect(app.texts()).toContain("PR opened: https://github.com/acme/app/pull/9");
+
+  await app.press("id:pending-approve");
+  await app.waitUntil(() => app.texts().includes("Comment posted."));
+  const post = app.requests().find((r) => r.url === "https://mock.local/api/issues/WATI-123/comments");
+  expect(post?.method).toBe("POST");
+  expect(post?.body).toContain('"text":"PR opened: https://github.com/acme/app/pull/9"');
+  expect(post?.headers["authorization"]).toBe("Bearer test-token");
+});

@@ -10,7 +10,14 @@ test("the inbox lists PRs, a taken-over PR is watched, and stopping removes it",
   expect(app.texts()).toContain("acme/app#42");
   expect(app.texts()).toContain("Fix the login test");
 
+  // Picking an agent repaints the chip at once, without a page switch.
+  const styleOf = (selector: string) => JSON.stringify(app.viewStyle(selector));
+  const localBefore = styleOf("id:pr-agent-42-local");
+  const codexBefore = styleOf("id:pr-agent-42-codex");
   await app.press("id:pr-agent-42-local");
+  await app.waitUntil(() => styleOf("id:pr-agent-42-local") !== localBefore);
+  expect(styleOf("id:pr-agent-42-codex")).toBe(codexBefore);
+
   await app.press("id:pr-watch-42");
   await app.waitFor("id:pr-watched-42");
   expect(app.texts()).toContain("当前 Provider");

@@ -36,6 +36,10 @@ Tools:
 - write_file {"path": "...", "content": "..."}: create or replace a file. The owner must approve it.
 - run_shell {"command": "...", "cwd": "..."}: run a shell command in the workspace. The owner must approve it.
 - open_pull_request {"title": "...", "body": "...", "base": "...", "draft": false}: open a GitHub pull request from the current branch with the `gh` CLI. The owner must approve it.
+- youtrack_issue {"id": "WATI-123"}: read a YouTrack ticket (description, fields, comments).
+- youtrack_search {"query": "..."}: search YouTrack tickets with a query.
+- youtrack_comment {"id": "WATI-123", "text": "..."}: comment on a YouTrack ticket. The owner must approve it.
+- youtrack_state {"id": "WATI-123", "state": "2.2 Code Review"}: move a YouTrack ticket to another state. The owner must approve it.
 
 After a tool runs, its result is sent back and you are asked again. Use another tool block if needed, otherwise answer the owner in plain text. One tool per reply; never invent a tool result."#
 }
@@ -44,6 +48,7 @@ pub(crate) fn needs_approval(call: &ToolCall) -> bool {
     matches!(
         call.tool.as_str(),
         "write_file" | "run_shell" | "open_pull_request"
+            | "youtrack_comment" | "youtrack_state"
     )
 }
 
@@ -64,6 +69,18 @@ pub(crate) fn summary(call: &ToolCall) -> String {
         "open_pull_request" => {
             format!("open_pull_request · {}", arg(call, "title").unwrap_or("?"))
         }
+        "youtrack_comment" => {
+            let id = arg(call, "id").unwrap_or("?");
+            let text: String = arg(call, "text").unwrap_or("").chars().take(80).collect();
+            format!("youtrack_comment · {id} · {text}…")
+        }
+        "youtrack_state" => {
+            let id = arg(call, "id").unwrap_or("?");
+            let state = arg(call, "state").unwrap_or("?");
+            format!("youtrack_state · {id} · {state}")
+        }
+        "youtrack_issue" => format!("youtrack_issue · {}", arg(call, "id").unwrap_or("?")),
+        "youtrack_search" => format!("youtrack_search · {}", arg(call, "query").unwrap_or("?")),
         "read_file" => format!("read_file · {}", arg(call, "path").unwrap_or("?")),
         "list_files" => format!("list_files · {}", arg(call, "path").unwrap_or(".")),
         other => other.to_owned(),
@@ -155,6 +172,65 @@ pub(crate) fn execute(settings: &Settings, call: &ToolCall) -> Result<String, St
     }
 }
 
+/// Whether this call is one of the YouTrack tools, which make async HTTP
+/// requests and are awaited by the core instead of run on the blocking pool.
+pub(crate) fn is_youtrack(call: &ToolCall) -> bool {
+    matches!(
+        call.tool.as_str(),
+        "youtrack_issue" | "youtrack_search" | "youtrack_comment" | "youtrack_state"
+    )
+}
+
+/// Runs a YouTrack tool. Reads run at once; the core asks the owner before
+/// calling this for `youtrack_comment` and `youtrack_state`.
+pub(crate) async fn execute_youtrack(
+    settings: &Settings,
+    call: &ToolCall,
+) -> Result<String, String> {
+    match call.tool.as_str() {
+        "youtrack_issue" => {
+            let id = arg(call, "id").ok_or_else(|| "youtrack_issue needs an id".to_owned())?;
+            crate::youtrack::issue(settings, id).await
+        }
+        "youtrack_search" => {
+            let query = arg(call, "query")
+                .ok_or_else(|| "youtrack_search needs a query".to_owned())?;
+            let tickets = crate::youtrack::search(settings, query).await?;
+            Ok(render_tickets(&tickets))
+        }
+        "youtrack_comment" => {
+            let id = arg(call, "id").ok_or_else(|| "youtrack_comment needs an id".to_owned())?;
+            let text = arg(call, "text").ok_or_else(|| "youtrack_comment needs text".to_owned())?;
+            crate::youtrack::comment(settings, id, text).await
+        }
+        "youtrack_state" => {
+            let id = arg(call, "id").ok_or_else(|| "youtrack_state needs an id".to_owned())?;
+            let state = arg(call, "state").ok_or_else(|| "youtrack_state needs a state".to_owned())?;
+            crate::youtrack::set_state(settings, id, state).await
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+/// A search result as one line per ticket, for the model.
+fn render_tickets(tickets: &[crate::youtrack::Ticket]) -> String {
+    if tickets.is_empty() {
+        return "(no tickets)".to_owned();
+    }
+    truncate(
+        tickets
+            .iter()
+            .map(|ticket| {
+                format!(
+                    "{} · {} [{}] · {}",
+                    ticket.id, ticket.summary, ticket.state, ticket.url
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        8_000,
+    )
+}
 fn read_file(root: &Path, path: &str) -> Result<String, String> {
     let full = resolve(root, path, false)?;
     let bytes = fs::read(&full).map_err(|e| format!("cannot read {}: {e}", full.display()))?;
@@ -495,6 +571,29 @@ mod tests {
         );
         assert!(needs_approval(&call));
         assert_eq!(summary(&call), "open_pull_request · Fix login");
+    }
+
+    #[test]
+    fn youtrack_tools_split_reads_from_writes() {
+        assert!(!needs_approval(&call("youtrack_issue", serde_json::json!({"id":"WATI-1"}))));
+        assert!(!needs_approval(&call("youtrack_search", serde_json::json!({"query":"x"}))));
+
+        let comment = call(
+            "youtrack_comment",
+            serde_json::json!({"id": "WATI-123", "text": "Posted the PR: https://github.com/acme/app/pull/9"}),
+        );
+        assert!(needs_approval(&comment));
+        assert_eq!(
+            summary(&comment),
+            "youtrack_comment · WATI-123 · Posted the PR: https://github.com/acme/app/pull/9…"
+        );
+
+        let state = call(
+            "youtrack_state",
+            serde_json::json!({"id": "WATI-123", "state": "2.2 Code Review"}),
+        );
+        assert!(needs_approval(&state));
+        assert_eq!(summary(&state), "youtrack_state · WATI-123 · 2.2 Code Review");
     }
 
     #[test]

@@ -15,6 +15,6 @@ export async function resetLocal() {
   await Local.request("/memory", JSON.stringify({ text: "" }));
   await Local.request(
     "/settings",
-    JSON.stringify({ display_name: "You", workspace: "", provider: "", model: "", api_base: "", api_key: "", locale: "zh" }),
+    JSON.stringify({ display_name: "You", workspace: "", provider: "", model: "", api_base: "", api_key: "", youtrack_url: "", youtrack_token: "", locale: "zh" }),
   );
 }

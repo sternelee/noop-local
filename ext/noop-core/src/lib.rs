@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 mod github;
 mod providers;
 mod tools;
+mod youtrack;
 
 /// The module TSX imports from `noop-core`.
 #[native_module("noop-core")]
@@ -57,6 +58,12 @@ impl Local {
         }
         if route == "/prs/poll" {
             return prs_poll_flow().await;
+        }
+        if route == "/tickets/inbox" {
+            return tickets_inbox_flow().await;
+        }
+        if route == "/tickets/take" {
+            return tickets_take_flow(body).await;
         }
         blocking(move || {
             let _guard = lock();
@@ -102,6 +109,13 @@ pub(crate) struct Settings {
     /// the machine except in the request to the provider the owner chose.
     api_key: String,
     locale: String,
+    /// The YouTrack instance. Empty means the default.
+    #[serde(default)]
+    youtrack_url: String,
+    /// Kept only in this app's data directory (0600 on Unix), like the API
+    /// key; when empty, the `YOUTRACK_TOKEN` environment variable is read.
+    #[serde(default)]
+    youtrack_token: String,
 }
 
 impl Default for Settings {
@@ -114,6 +128,8 @@ impl Default for Settings {
             api_base: String::new(),
             api_key: String::new(),
             locale: "zh".to_owned(),
+            youtrack_url: "https://clareai.myjetbrains.com".to_owned(),
+            youtrack_token: String::new(),
         }
     }
 }
@@ -711,6 +727,24 @@ async fn message_flow(body: String) -> Result<String, String> {
     state_json_at(&root)
 }
 
+/// Runs one tool call. YouTrack tools are async HTTP calls and await the
+/// YouTrack module directly; file and shell tools stay on the blocking pool.
+async fn run_tool(settings: &Settings, call: &tools::ToolCall) -> String {
+    if tools::is_youtrack(call) {
+        return match tools::execute_youtrack(settings, call).await {
+            Ok(text) => text,
+            Err(error) => format!("tool error: {error}"),
+        };
+    }
+    let call_for_run = call.clone();
+    let settings_for_run = settings.clone();
+    match blocking(move || tools::execute(&settings_for_run, &call_for_run)).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => format!("tool error: {error}"),
+        Err(error) => format!("tool task failed: {error}"),
+    }
+}
+
 /// Runs the model until it answers without a tool call, or stops at an action
 /// that needs the owner's approval.
 async fn run_agent(
@@ -791,14 +825,7 @@ async fn run_agent(
             return Ok(());
         }
 
-        let call_for_run = call.clone();
-        let settings_for_run = settings.clone();
-        let result = match blocking(move || tools::execute(&settings_for_run, &call_for_run)).await
-        {
-            Ok(Ok(text)) => text,
-            Ok(Err(error)) => format!("tool error: {error}"),
-            Err(error) => format!("tool task failed: {error}"),
-        };
+        let result = run_tool(&settings, &call).await;
         let _guard = lock();
         record_task_pr(root, task, &call, &result)?;
         append_note(
@@ -844,13 +871,7 @@ async fn approve_flow(body: String) -> Result<String, String> {
         args: pending.args.clone(),
     };
     let result = if approve {
-        let settings_for_run = settings.clone();
-        let call_for_run = call.clone();
-        match blocking(move || tools::execute(&settings_for_run, &call_for_run)).await {
-            Ok(Ok(text)) => text,
-            Ok(Err(error)) => format!("tool error: {error}"),
-            Err(error) => format!("tool task failed: {error}"),
-        }
+        run_tool(&settings, &call).await
     } else {
         if settings.locale.starts_with("zh") {
             "你拒绝了这次操作。"
@@ -1115,6 +1136,105 @@ async fn prs_poll_flow() -> Result<String, String> {
     state_json_at(&root)
 }
 
+/// The ticket inbox: the owner's unresolved YouTrack tickets, read-only.
+async fn tickets_inbox_flow() -> Result<String, String> {
+    let settings = {
+        let root = ensure_dir()?;
+        let _guard = lock();
+        load_settings(&root)
+    };
+    let list = youtrack::inbox(&settings).await?;
+    Ok(json!({ "tickets": list }).to_string())
+}
+
+/// The prompt a ticket task starts with. The same English steps run in both
+/// locales; the owner's language only decides how the agent reports back.
+fn takeover_prompt(id: &str, summary: &str, url: &str, language: &str) -> String {
+    format!(
+        "Implement YouTrack ticket {id}: {summary} ({url}).\n\
+\nWork one tool call per reply:\n\
+1. youtrack_issue {id}: read the description, comments and current state.\n\
+2. Pick the repo from the owner's notes (the memory section). If the ticket does not clearly name one repo, stop and ask the owner with 2-3 options. If the ticket is in the standing backlog, say so and stop.\n\
+3. Check the checkout: run_shell \"git status --porcelain && git branch --show-current\" with cwd set to the repo. If it is dirty or not on its default branch, stop and ask the owner.\n\
+4. Fetch and create a branch named {id} from origin/<default branch>. Never push to main/master, never force-push, never merge.\n\
+5. Implement the change and verify it with the repo's own commands (see its AGENTS.md). Every write_file and run_shell waits for the owner's approval.\n\
+6. Commit and open the pull request with open_pull_request: title \"[{id}] type(scope): subject\", English, not draft.\n\
+7. Post the PR URL on the ticket with youtrack_comment, then move it to \"2.2 Code Review\" with youtrack_state. Skip the state change if the ticket is already there or is an Epic.\n\
+8. Report to the owner: PR link, what changed, test results. Merging is the owner's decision.\n\
+\nThe owner reads {language}; report to them in their language."
+    )
+}
+
+/// Takes over one ticket: creates a task for the chosen agent with the
+/// takeover steps as its first message, and runs it like a sent message.
+/// Like `/message`, this refuses while an approval is pending: there is one
+/// approval slot.
+async fn tickets_take_flow(body: String) -> Result<String, String> {
+    let input: Value = serde_json::from_str(&body).map_err(|e| format!("invalid request: {e}"))?;
+    let id = youtrack::valid_id(input.get("id").and_then(Value::as_str).unwrap_or(""))?.to_owned();
+    let summary = input
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let agent = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if !matches!(agent.as_str(), "" | "claude-code" | "codex") {
+        return Err("unknown ticket agent".to_owned());
+    }
+    let root = ensure_dir()?;
+    let settings = {
+        let _guard = lock();
+        load_settings(&root)
+    };
+    let task = {
+        let _guard = lock();
+        if load_pending(&root).is_some() {
+            return Err(pending_waiting_error());
+        }
+        let task = create_task_for(&root, format!("{id} · {summary}"), agent.clone());
+        let url = format!("{}/issue/{id}", youtrack::instance_url(&settings));
+        let language = if settings.locale.starts_with("zh") {
+            "Chinese"
+        } else if settings.locale.starts_with("en") {
+            "English"
+        } else {
+            settings.locale.trim()
+        };
+        let prompt = takeover_prompt(&id, &summary, &url, language);
+        append_note(&root, &task.id, "user", &prompt)?;
+        task
+    };
+    if settings.provider.trim().is_empty() && agent.is_empty() {
+        // No provider and no picked agent: the unconfigured stub answers, as
+        // for a sent message. A picked CLI runs regardless of the provider.
+        // The unconfigured stub answers, as for a sent message.
+        let reply = providers::stub_reply(&settings, &load_messages(&root));
+        let _guard = lock();
+        append_note(&root, &task.id, "system", &reply)?;
+        set_task_status(&root, &task.id, "done")?;
+        return state_json_at(&root);
+    }
+    // The picked agent chooses its own CLI; with no provider configured the
+    // local stub already answered above.
+    let run_as = agent.as_str();
+    if let Err(error) = run_agent(&root, &settings, &task.id, run_as).await {
+        let _guard = lock();
+        let note = if settings.locale.starts_with("zh") {
+            format!("agent 停止：{error}")
+        } else {
+            format!("The agent stopped: {error}")
+        };
+        append_note(&root, &task.id, "system", &note)?;
+        set_task_status(&root, &task.id, "failed")?;
+    }
+    state_json_at(&root)
+}
 fn save_memory_at(root: &Path, body: &str) -> Result<String, String> {
     let input: Value = serde_json::from_str(body).map_err(|e| format!("invalid memory: {e}"))?;
     let text = input
@@ -1291,6 +1411,8 @@ fn save_settings_at(root: &Path, body: &str) -> Result<String, String> {
     read("api_base", &mut settings.api_base);
     read("api_key", &mut settings.api_key);
     read("locale", &mut settings.locale);
+    read("youtrack_url", &mut settings.youtrack_url);
+    read("youtrack_token", &mut settings.youtrack_token);
     if settings.locale.is_empty() {
         settings.locale = "zh".to_owned();
     }

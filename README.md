@@ -29,6 +29,11 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
   the owner explicitly takes over is written to `prs.json`; only those entries are polled, every 60 seconds while the
   app is open. A changed PR creates a task assigned to the chosen agent, so writes and shell commands still wait for
   local approval. Closing the app stops the timer; there is no daemon.
+- **YouTrack tickets**: the Tickets screen lists the unresolved tickets assigned to the owner (`/tickets/inbox`), with the
+  actionable ones (`1. Open`, `2.1 In Progress`) first. Taking one over creates a task for the picked agent with a fixed
+  step-by-step prompt (read the ticket, pick the repo, branch, implement, PR, comment, move to Code Review). The model
+  reads tickets with `youtrack_issue` / `youtrack_search` at once; `youtrack_comment` and `youtrack_state` wait for the
+  owner's approval. The token comes from Settings or `YOUTRACK_TOKEN` and never appears in errors or tool output.
 - **Tasks** (`T-0001`, …) recorded for every message, with `active` / `waiting` / `done` / `failed`; **approvals**
   (`P-…`) shown in the chat. The Tasks page shows the waiting status. A failed task has a **Retry** button that sends
   its message again as a new task. On startup, tasks left `active` (or waiting without an approval) are marked failed
@@ -48,8 +53,8 @@ nsh check               # Rust crate + TypeScript
 bash test.sh             # isolated store, one test file at a time
 ```
 
-`test.sh` also runs the Rust unit tests: **37 tests** (23 Rust + 14 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
-`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx` and `Pending.test.tsx` drive
+`test.sh` also runs the Rust unit tests: **51 tests** (34 Rust + 17 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx`, `Tickets.test.tsx` and `Pending.test.tsx` drive
 the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
 
@@ -60,6 +65,7 @@ App.tsx                    chat, tasks, routines and settings UI
 ext/noop-core/src/lib.rs   local store, memory, routines, tasks, approvals, agent loop
 ext/noop-core/src/providers.rs  Anthropic / OpenAI-compatible / Ollama / Claude Code / Codex
 ext/noop-core/src/github.rs     gh inbox, PR snapshots, change fingerprints
+ext/noop-core/src/youtrack.rs   YouTrack inbox, issue reads, comments, state changes
 ext/noop-core/src/tools.rs      tool protocol, sandbox, file and shell tools
 nsh.json                   app metadata, theme, network capability
 ```
@@ -98,6 +104,9 @@ explicitly; there is no undo.
 carefully: if it contains `.env`, SSH keys or the app's own data directory, the model can read them. `run_shell` is not
 sandboxed; its approval card shows the command and cwd, but the command can still reach files outside the workspace.
 The API key is stored in `settings.json` in plain text (mode `0600`), not in the system keychain.
+The YouTrack token is stored the same way in `settings.json` (plain text, mode `0600`); when the setting is empty, the
+`YOUTRACK_TOKEN` environment variable is read instead. Ticket text and comments the agent reads go to the configured
+provider, like any other tool output; `youtrack_comment` and `youtrack_state` changes wait for the owner's approval.
 `claude-code` and `codex` use the CLI's own login and settings; the local app does not store their credentials, and the
 prompt is sent by the CLI. They are invoked with tools disabled/read-only so file writes and shell commands still go
 through local approvals. A watched PR sends its title, URL and diff/comments (when the agent reads them) through the
