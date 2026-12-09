@@ -60,6 +60,19 @@ bash test.sh             # isolated store, one test file at a time
 the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
 
+## Package (CI)
+
+The Package workflow (`.github/workflows/package.yml`) builds an installable app on
+macOS, Windows and Linux runners — `bash package.sh` on macOS, `nsh package --target` on the
+other two — and uploads each build as an artifact. It runs on `v*` tags, pull requests and
+manual dispatches; a plain push to `main` does not build.
+
+A release is a tag matching `nsh.json`'s version: bump `version` there, tag `v<version>` and
+push. The workflow checks the tag against `nsh.json` first, and the release job then publishes
+all three platform builds (the macOS zip and tarball, the Windows zip, the Linux tarball) to a
+GitHub Release with generated notes. macOS builds are ad-hoc signed; pass `SIGN` and
+`NOTARY_PROFILE` to `package.sh` for a Developer ID build.
+
 ## Layout
 ```text
 App.tsx                    chat, tasks, routines and settings UI

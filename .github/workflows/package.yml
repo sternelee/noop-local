@@ -1,0 +1,270 @@
+name: Package
+
+# Noop Local ships as a local desktop app for macOS, Windows and Linux, so
+# three runners each package their own platform with `nsh package`. A `v*` tag
+# also cuts a GitHub Release collecting all three builds.
+#
+# Only tags, pull requests and manual dispatches build: a plain push to `main`
+# does not. Use Actions -> Package -> Run workflow when a build from `main` is
+# wanted.
+#
+# `runs-on` for the macOS job is `MACOS_RUNNER` when the repository sets that
+# variable, else `macos-latest`: hosted image names differ per account and
+# plan, and an unsupported label fails the job before any step runs.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fail fast, before any build, when a release tag names another version than
+  # nsh.json does, so the release and the app agree.
+  tag-check:
+    name: Tag matches nsh.json
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the tag with nsh.json
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c 'import json; print(json.load(open("nsh.json"))["version"])')
+          if [ "${GITHUB_REF_NAME#v}" != "$VERSION" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match nsh.json version $VERSION" >&2
+            exit 1
+          fi
+
+  macos:
+    name: macOS
+    needs: tag-check
+    if: always() && (needs.tag-check.result == 'success' || needs.tag-check.result == 'skipped')
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # nsh-core and the app's crate are the slow part of a cold build. A
+      # stale target only costs a rebuild: cargo invalidates what changed.
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .nsh/rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('ext/**/Cargo.lock', 'nsh.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # Pinned: nsh.lock and noop-core are for nsh 0.8.1, and a newer nsh
+      # refuses to build an older nsh-core.
+      - name: Install nsh
+        run: |
+          set -euo pipefail
+          NSH_VERSION=v0.8.1 curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        run: |
+          nsh --version
+          uname -m
+          rustc -vV
+          cargo -V
+
+      # Ad-hoc signed by default; package.sh adds the Developer ID and
+      # notarization when SIGN / NOTARY_PROFILE are set in the environment.
+      - name: Package
+        run: bash package.sh
+
+      - name: Zip the app
+        id: zip
+        run: |
+          set -euo pipefail
+          APP=$(find .nsh/out -maxdepth 1 -name "*.app" -type d | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "no .app in .nsh/out:" >&2
+            find .nsh/out -maxdepth 2 >&2
+            exit 1
+          fi
+          TARBALL=$(find .nsh/out -maxdepth 1 -name "Noop-Local-*-macos-*.tar.gz" | head -n 1)
+          if [ -z "$TARBALL" ]; then
+            echo "package.sh wrote no tarball:" >&2
+            find .nsh/out -maxdepth 2 >&2
+            exit 1
+          fi
+          NAME="Noop-Local-macos-$(uname -m).zip"
+          # ditto keeps the bundle's structure and signatures; plain zip breaks them.
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$NAME"
+          echo "zip=$NAME" >> "$GITHUB_OUTPUT"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          du -sh "$APP" "$NAME" "$TARBALL"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Noop-Local-macos
+          path: |
+            ${{ steps.zip.outputs.zip }}
+            ${{ steps.zip.outputs.tarball }}
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    needs: tag-check
+    if: always() && (needs.tag-check.result == 'success' || needs.tag-check.result == 'skipped')
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .nsh/rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('ext/**/Cargo.lock', 'nsh.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # The shell installer is POSIX-only; Windows installs through
+      # install.ps1, pinned the same way.
+      - name: Install nsh
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = 'v0.8.1'
+          irm https://nsh.dev/install.ps1 | iex
+          Add-Content $env:GITHUB_PATH (Join-Path $env:LOCALAPPDATA 'nsh\bin')
+
+      - name: Toolchain versions
+        run: |
+          nsh --version
+          rustc -vV
+          cargo -V
+
+      - name: Package
+        run: nsh package --target windows
+
+      - name: Collect the build
+        id: zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP=$(find .nsh/out -maxdepth 1 -name "*.zip" | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "no .zip in .nsh/out:" >&2
+            find .nsh/out -maxdepth 2 >&2
+            exit 1
+          fi
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          du -sh "$ZIP"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Noop-Local-windows
+          path: ${{ steps.zip.outputs.zip }}
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    needs: tag-check
+    if: always() && (needs.tag-check.result == 'success' || needs.tag-check.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # nsh-core draws with GTK 4 on Linux; web views stay out (the app uses
+      # none), so WebKitGTK's dev package is not needed.
+      - name: System dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-4-dev
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .nsh/rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('ext/**/Cargo.lock', 'nsh.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install nsh
+        run: |
+          set -euo pipefail
+          NSH_VERSION=v0.8.1 curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        run: |
+          nsh --version
+          rustc -vV
+          cargo -V
+
+      - name: Package
+        run: nsh package --target linux
+
+      - name: Collect the build
+        id: tar
+        run: |
+          set -euo pipefail
+          TARBALL=$(find .nsh/out -maxdepth 1 -name "*.tar.gz" | head -n 1)
+          if [ -z "$TARBALL" ]; then
+            echo "no .tar.gz in .nsh/out:" >&2
+            find .nsh/out -maxdepth 2 >&2
+            exit 1
+          fi
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          du -sh "$TARBALL"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Noop-Local-linux
+          path: ${{ steps.tar.outputs.tarball }}
+          if-no-files-found: error
+
+  # Tags only: gather the three platform builds into one GitHub Release.
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Noop-Local-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
