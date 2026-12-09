@@ -37,6 +37,7 @@ Tools:
 - run_shell {"command": "...", "cwd": "..."}: run a shell command in the workspace. The owner must approve it.
 - open_pull_request {"title": "...", "body": "...", "base": "...", "draft": false}: open a GitHub pull request from the current branch with the `gh` CLI. The owner must approve it.
 - pr_comment {"repo": "owner/name", "number": 42, "body": "..."}: post a review comment on a pull request with the `gh` CLI. The owner must approve it. Use it for your verdict on a PR; approving, requesting changes and merging are the owner's decisions and have no tool.
+- ask_user {"question": "Merge acme/app#42 now?", "summary": "the facts the owner needs to decide", "options": [{"id": "A", "label": "Merge now (squash)"}, {"id": "B", "label": "Wait for Dan's review"}], "recommend": "A"}: ask the owner something only they can decide (merging, a product call, money). The card waits for their choice and it comes back as the tool result. Do every part that does not depend on the answer first; use it instead of a plain-text question when the work stops on the answer.
 - youtrack_issue {"id": "WATI-123"}: read a YouTrack ticket (description, fields, comments).
 - youtrack_search {"query": "..."}: search YouTrack tickets with a query.
 - youtrack_comment {"id": "WATI-123", "text": "..."}: comment on a YouTrack ticket. The owner must approve it.
@@ -91,12 +92,143 @@ pub(crate) fn summary(call: &ToolCall) -> String {
             let state = arg(call, "state").unwrap_or("?");
             format!("youtrack_state · {id} · {state}")
         }
+        "ask_user" => {
+            let question = arg(call, "question").unwrap_or("?").trim();
+            format!("ask_user · {question}")
+        }
         "youtrack_issue" => format!("youtrack_issue · {}", arg(call, "id").unwrap_or("?")),
         "youtrack_search" => format!("youtrack_search · {}", arg(call, "query").unwrap_or("?")),
         "read_file" => format!("read_file · {}", arg(call, "path").unwrap_or("?")),
         "list_files" => format!("list_files · {}", arg(call, "path").unwrap_or(".")),
         other => other.to_owned(),
     }
+}
+
+/// A question the model puts to the owner with `ask_user`. The owner picks
+/// an option or answers in their own words, and that answer is the tool
+/// result. Unlike an approval nothing runs afterwards: the run continues
+/// with the answer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Question {
+    pub question: String,
+    pub summary: String,
+    /// `(id, label)` pairs, 2 to 6 of them.
+    pub options: Vec<(String, String)>,
+    /// The id the model recommends, if any. Always one of `options`.
+    pub recommendation: Option<String>,
+}
+
+/// Validates an `ask_user` call: a question of 1 to 300 characters, an
+/// optional summary of at most 4000, 2 to 6 options with short unique ids
+/// and non-empty labels, and an optional `recommend` that names one of
+/// them. The error says what is wrong so the model can ask again.
+pub(crate) fn question(call: &ToolCall) -> Result<Question, String> {
+    let question = arg(call, "question")
+        .map(str::trim)
+        .filter(|question| !question.is_empty())
+        .ok_or_else(|| "ask_user needs a question".to_owned())?;
+    let length = question.chars().count();
+    if length > 300 {
+        return Err(format!(
+            "ask_user question is {length} characters; the limit is 300"
+        ));
+    }
+    let summary = arg(call, "summary").unwrap_or("").trim().to_owned();
+    let length = summary.chars().count();
+    if length > 4_000 {
+        return Err(format!(
+            "ask_user summary is {length} characters; the limit is 4000"
+        ));
+    }
+    let raw = call
+        .args
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "ask_user needs an options array of 2 to 6 {id, label} objects".to_owned())?;
+    if raw.len() < 2 {
+        return Err(format!(
+            "ask_user needs at least 2 options, got {}",
+            raw.len()
+        ));
+    }
+    if raw.len() > 6 {
+        return Err(format!(
+            "ask_user takes at most 6 options, got {}",
+            raw.len()
+        ));
+    }
+    let mut options: Vec<(String, String)> = Vec::with_capacity(raw.len());
+    for (index, option) in raw.iter().enumerate() {
+        let id = option
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("ask_user option {} needs an id", index + 1))?;
+        let length = id.chars().count();
+        if length > 12 {
+            return Err(format!(
+                "ask_user option id {id:?} is {length} characters; the limit is 12"
+            ));
+        }
+        if id.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "ask_user option id {id:?} must not contain whitespace"
+            ));
+        }
+        if options
+            .iter()
+            .any(|(seen, _)| seen.eq_ignore_ascii_case(id))
+        {
+            return Err(format!("ask_user option id {id:?} is used twice"));
+        }
+        let label = option
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .ok_or_else(|| format!("ask_user option {id:?} needs a label"))?;
+        let length = label.chars().count();
+        if length > 200 {
+            return Err(format!(
+                "ask_user option {id:?} label is {length} characters; the limit is 200"
+            ));
+        }
+        options.push((id.to_owned(), label.to_owned()));
+    }
+    let recommendation = match call.args.get("recommend") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                None
+            } else {
+                match options
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(value))
+                {
+                    Some((id, _)) => Some(id.clone()),
+                    None => {
+                        let ids = options
+                            .iter()
+                            .map(|(id, _)| id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!(
+                            "ask_user recommend {value:?} is not one of the option ids: {ids}"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => return Err("ask_user recommend must be an option id".to_owned()),
+    };
+    Ok(Question {
+        question: question.to_owned(),
+        summary,
+        options,
+        recommendation,
+    })
 }
 
 /// Splits a model reply into the text to show and, when present, the tool it
@@ -607,7 +739,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_pr_comment_needs_approval_and_has_no_merge_tool() {
         let comment = call(
             "pr_comment",
@@ -642,7 +773,9 @@ mod tests {
         assert!(execute(&settings, &empty_body).is_err());
     }
 
-    fn youtrack_tools_split_reads_from_writes() {        assert!(!needs_approval(&call("youtrack_issue", serde_json::json!({"id":"WATI-1"}))));
+    #[test]
+    fn youtrack_tools_split_reads_from_writes() {
+        assert!(!needs_approval(&call("youtrack_issue", serde_json::json!({"id":"WATI-1"}))));
         assert!(!needs_approval(&call("youtrack_search", serde_json::json!({"query":"x"}))));
 
         let comment = call(
@@ -691,5 +824,190 @@ mod tests {
         ));
         assert!(shell.contains("ls"));
         assert!(shell.contains("cwd src"));
+    }
+
+    #[test]
+    fn an_ask_user_question_parses_with_its_options_and_recommendation() {
+        let call = call(
+            "ask_user",
+            serde_json::json!({
+                "question": "  Merge acme/app#42 now?  ",
+                "summary": " CI is green; Dan has not replied in two days. ",
+                "options": [
+                    {"id": "A", "label": "Merge now (squash)"},
+                    {"id": "B", "label": "Wait for Dan's review"}
+                ],
+                "recommend": "a",
+            }),
+        );
+        let question = question(&call).unwrap();
+        assert_eq!(question.question, "Merge acme/app#42 now?");
+        assert_eq!(question.summary, "CI is green; Dan has not replied in two days.");
+        assert_eq!(
+            question.options,
+            vec![
+                ("A".to_owned(), "Merge now (squash)".to_owned()),
+                ("B".to_owned(), "Wait for Dan's review".to_owned()),
+            ]
+        );
+        // The recommendation comes back as the option's own id, so the UI
+        // can compare them directly.
+        assert_eq!(question.recommendation.as_deref(), Some("A"));
+
+        // A question is not a gated tool: it blocks on the card, not here.
+        assert!(!needs_approval(&call));
+        assert_eq!(summary(&call), "ask_user · Merge acme/app#42 now?");
+    }
+
+    #[test]
+    fn an_ask_user_question_needs_neither_a_summary_nor_a_recommendation() {
+        let question = question(&call(
+            "ask_user",
+            serde_json::json!({
+                "question": "Lunch?",
+                "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
+                "recommend": "",
+            }),
+        ))
+        .unwrap();
+        assert_eq!(question.summary, "");
+        assert_eq!(question.options.len(), 2);
+        assert_eq!(question.recommendation, None);
+    }
+
+    #[test]
+    fn an_ask_user_question_without_a_question_is_rejected() {
+        let options = serde_json::json!([{"id": "A", "label": "a"}, {"id": "B", "label": "b"}]);
+        for args in [
+            serde_json::json!({ "options": options }),
+            serde_json::json!({ "question": "   ", "options": options }),
+            serde_json::json!({ "question": 42, "options": options }),
+        ] {
+            let error = question(&call("ask_user", args)).unwrap_err();
+            assert_eq!(error, "ask_user needs a question");
+        }
+    }
+
+    #[test]
+    fn an_ask_user_question_needs_two_to_six_options() {
+        let one = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": [{"id": "A", "label": "a"}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(one, "ask_user needs at least 2 options, got 1");
+
+        let seven: Vec<Value> = ('A'..='G')
+            .map(|id| serde_json::json!({"id": id.to_string(), "label": "x"}))
+            .collect();
+        let seven = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": seven}),
+        ))
+        .unwrap_err();
+        assert_eq!(seven, "ask_user takes at most 6 options, got 7");
+
+        let none = question(&call("ask_user", serde_json::json!({"question": "Q?"}))).unwrap_err();
+        assert_eq!(
+            none,
+            "ask_user needs an options array of 2 to 6 {id, label} objects"
+        );
+    }
+
+    #[test]
+    fn ask_user_option_ids_are_short_unique_and_without_whitespace() {
+        let duplicate = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": [{"id": "A", "label": "a"}, {"id": "a", "label": "b"}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(duplicate, "ask_user option id \"a\" is used twice");
+
+        let spaced = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": [{"id": "merge now", "label": "a"}, {"id": "B", "label": "b"}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            spaced,
+            "ask_user option id \"merge now\" must not contain whitespace"
+        );
+
+        let long = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": [{"id": "ABCDEFGHIJKLM", "label": "a"}, {"id": "B", "label": "b"}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            long,
+            "ask_user option id \"ABCDEFGHIJKLM\" is 13 characters; the limit is 12"
+        );
+
+        let missing = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": [{"label": "a"}, {"id": "B", "label": "b"}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(missing, "ask_user option 1 needs an id");
+    }
+
+    #[test]
+    fn ask_user_option_labels_are_required() {
+        let empty = question(&call(
+            "ask_user",
+            serde_json::json!({"question": "Q?", "options": [{"id": "A", "label": "a"}, {"id": "B", "label": "  "}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(empty, "ask_user option \"B\" needs a label");
+    }
+
+    #[test]
+    fn an_ask_user_recommendation_must_name_an_option() {
+        let call = call(
+            "ask_user",
+            serde_json::json!({
+                "question": "Q?",
+                "options": [{"id": "A", "label": "a"}, {"id": "B", "label": "b"}],
+                "recommend": "C",
+            }),
+        );
+        assert_eq!(
+            question(&call).unwrap_err(),
+            "ask_user recommend \"C\" is not one of the option ids: A, B"
+        );
+    }
+
+    #[test]
+    fn ask_user_text_lengths_are_capped() {
+        let long_question = "q".repeat(301);
+        assert_eq!(
+            question(&call("ask_user", serde_json::json!({
+                "question": long_question,
+                "options": [{"id": "A", "label": "a"}, {"id": "B", "label": "b"}],
+            })))
+            .unwrap_err(),
+            "ask_user question is 301 characters; the limit is 300"
+        );
+
+        let long_summary = "s".repeat(4_001);
+        assert_eq!(
+            question(&call("ask_user", serde_json::json!({
+                "question": "Q?",
+                "summary": long_summary,
+                "options": [{"id": "A", "label": "a"}, {"id": "B", "label": "b"}],
+            })))
+            .unwrap_err(),
+            "ask_user summary is 4001 characters; the limit is 4000"
+        );
+
+        let long_label = "l".repeat(201);
+        assert_eq!(
+            question(&call("ask_user", serde_json::json!({
+                "question": "Q?",
+                "options": [{"id": "A", "label": long_label}, {"id": "B", "label": "b"}],
+            })))
+            .unwrap_err(),
+            "ask_user option \"A\" label is 201 characters; the limit is 200"
+        );
     }
 }

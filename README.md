@@ -23,6 +23,8 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
   command and its working directory. `run_shell` itself is not sandboxed: it runs with the owner's permissions, so the
   approval is the boundary. `open_pull_request` runs `gh pr create` in the workspace after approval and records the
   returned GitHub URL on the task, so the Tasks page shows a `PR #42` chip.
+  Approvals and decisions share one waiting card: `ask_user` raises a question with two to six options and a
+  recommendation, and `/approve` takes the chosen option or the owner's free text, which comes back as the tool result.
 - A UI that follows `app/`'s shell: a two-column window with a sidebar for decisions, tasks and recent work, a
   conversation with avatars and day dividers, monospace code blocks, and grouped settings cards.
 - **PR review inbox** (`prs.json`): `gh search prs --review-requested=@me` lists PRs waiting for the owner. Only a PR
@@ -61,8 +63,8 @@ nsh check               # Rust crate + TypeScript
 bash test.sh             # isolated store, one test file at a time
 ```
 
-`test.sh` also runs the Rust unit tests: **51 tests** (34 Rust + 17 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
-`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx`, `Tickets.test.tsx` and `Pending.test.tsx` drive
+`test.sh` also runs the Rust unit tests: **80 tests** (61 Rust + 19 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx`, `Tickets.test.tsx`, `Pending.test.tsx` and `Decision.test.tsx` drive
 the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
 

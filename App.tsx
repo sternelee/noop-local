@@ -16,7 +16,7 @@ type Message = { id: string; ts: number; role: Role; text: string; task?: string
 type Task = { id: string; title: string; status: "active" | "waiting" | "done" | "failed" | string; created: number; updated: number; pr?: string; agent?: string };
 type PrItem = { repo: string; number: number; title: string; url: string; updated: string; draft: boolean };
 type PrWatch = { id: string; repo: string; number: number; title: string; url: string; agent: string; status: string; fingerprint: string; pr_updated: string; checked: number; last_task: number; note: string; reviewed_head: string; ci: string; task: string };
-type Pending = { id: string; task: string; tool: string; args: Record<string, unknown>; summary: string; created: number };
+type Pending = { id: string; task: string; tool: string; args: Record<string, unknown>; summary: string; created: number; kind?: string; question?: string; options?: { id: string; label: string }[]; recommendation?: string | null };
 type Routine = { id: string; name: string; prompt: string; updated: number };
 type Settings = { display_name: string; workspace: string; provider: string; model: string; api_base: string; api_key: string; locale: string; youtrack_url?: string; youtrack_token?: string };
 type Ticket = { id: string; summary: string; state: string; updated: string; project: string; url: string; actionable?: boolean };
@@ -118,6 +118,9 @@ function App() {
   const state = signal<State | null>(null);
   const tab = signal<"chat" | "tasks" | "tickets" | "prs" | "routines" | "settings">("chat");
   const draft = signal("");
+  // The owner's own words on a question card. Cleared whenever the waiting
+  // card changes, so it never leaks into the next one.
+  const answer = signal("");
   const busy = signal(false);
   const error = signal<string | null>(null);
   const notice = signal<string | null>(null);
@@ -166,6 +169,7 @@ function App() {
 
   const adopt = (raw: string) => {
     const next = JSON.parse(raw) as State;
+    if (next.pending?.id !== state()?.pending?.id) answer.set("");
     state.set(next);
     settings.set({ ...next.settings });
     memory.set(next.memory ?? "");
@@ -250,14 +254,16 @@ function App() {
     }
   }
 
-  async function resolve(approve: boolean) {
+  // `choice` is an option id on the waiting card ("approve" / "deny" for an
+  // approval) or the owner's own words.
+  async function resolve(choice: string) {
     const waiting = s()?.pending;
     if (!waiting || busy()) return;
     busy.set(true);
     error.set(null);
     notice.set(null);
     try {
-      adopt(await Local.request("/approve", JSON.stringify({ id: waiting.id, approve })));
+      adopt(await Local.request("/approve", JSON.stringify({ id: waiting.id, choice })));
     } catch (e) {
       error.set(String(e));
     } finally {
@@ -724,6 +730,7 @@ function App() {
 
   const ApprovalCard = (props: { pending: Pending }) => {
     const pending = props.pending;
+    const isQuestion = pending.kind === "question";
     const isWrite = pending.tool === "write_file";
     const isShell = pending.tool === "run_shell";
     const isComment = pending.tool === "youtrack_comment";
@@ -753,7 +760,52 @@ function App() {
           gap: 10,
         }}
       >
-        <Text style={{ fontSize: 12.5, fontWeight: "700", color: token("warn") }}>{t("需要你批准", "Approval needed")}</Text>
+        <Text style={{ fontSize: 12.5, fontWeight: "700", color: token("warn") }}>{isQuestion ? t("需要你决定", "Your decision") : t("需要你批准", "Approval needed")}</Text>
+        {isQuestion ? (
+          <>
+            <View selectable>
+              <Text testID="pending-question" style={{ fontSize: 13.5, fontWeight: "700", color: fg, lineHeight: 19 }}>{pending.question || pending.summary}</Text>
+            </View>
+            {pending.summary ? (
+              <View selectable>
+                <Text testID="pending-summary" style={{ fontSize: 13, color: muted, lineHeight: 19 }}>{pending.summary}</Text>
+              </View>
+            ) : null}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              <Each of={pending.options ?? []} key={(option) => option.id}>
+                {(item) => {
+                  const option = item();
+                  const recommended = !!pending.recommendation && pending.recommendation === option.id;
+                  return (
+                    <Button
+                      label={`${option.id} · ${option.label}`}
+                      onPress={() => void resolve(option.id)}
+                      primary={recommended}
+                      disabled={busy()}
+                      testID={`pending-option-${option.id}`}
+                    />
+                  );
+                }}
+              </Each>
+              {pending.recommendation ? (
+                <View testID="pending-recommended" style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, backgroundColor: token("info-tint") }}>
+                  <Text style={{ fontSize: 10.5, fontWeight: "600", color: token("info") }}>{t("推荐", "Recommended")}</Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Input
+                testID="pending-answer"
+                value={answer()}
+                placeholder={t("或直接回答…", "Or answer in your own words…")}
+                onChange={({ value }) => answer.set(value)}
+                style={{ flex: 1, minHeight: 32, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: border, backgroundColor: field, color: fg, fontSize: 13 }}
+              />
+              <Button label={t("回答", "Answer")} onPress={() => void resolve(answer().trim())} disabled={busy() || !answer().trim()} testID="pending-answer-send" />
+            </View>
+          </>
+        ) : (
+          <>
         <View selectable><Text style={{ fontSize: 13, color: fg, lineHeight: 19 }}>{pending.summary}</Text></View>
         {isState ? (
           <View testID="pending-state" style={{ gap: 4 }}>
@@ -765,7 +817,6 @@ function App() {
           <View testID="pending-detail" style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: token("warn"), backgroundColor: bg }}>
             <Text style={{ fontSize: 11.5, fontWeight: "600", color: muted }}>
               {detailLabel}
-              {isWrite && path ? ` · ${path}` : ""}
               {isWrite && path ? ` · ${path}` : ""}
             </Text>
             <Scroll style={{ maxHeight: 220 }}>
@@ -791,9 +842,11 @@ function App() {
           </View>
         ) : null}
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Button label={t("批准", "Approve")} onPress={() => void resolve(true)} primary testID="pending-approve" disabled={busy()} />
-          <Button label={t("拒绝", "Deny")} onPress={() => void resolve(false)} testID="pending-deny" disabled={busy()} />
+          <Button label={t("批准", "Approve")} onPress={() => void resolve("approve")} primary testID="pending-approve" disabled={busy()} />
+          <Button label={t("拒绝", "Deny")} onPress={() => void resolve("deny")} testID="pending-deny" disabled={busy()} />
         </View>
+          </>
+        )}
       </View>
     );
   };
@@ -883,8 +936,8 @@ function App() {
             hoverStyle={{ backgroundColor: token("warn-tint") }}
             style={{ paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, gap: 2 }}
           >
-            <Text style={{ fontSize: 12, color: fg, numberOfLines: 1 }}>{s()!.pending!.summary}</Text>
-            <Text style={{ fontSize: 10, color: muted }}>{s()!.pending!.task} · {t("等待批准", "waiting")}</Text>
+            <Text style={{ fontSize: 12, color: fg, numberOfLines: 1 }}>{s()!.pending!.kind === "question" ? s()!.pending!.question : s()!.pending!.summary}</Text>
+            <Text style={{ fontSize: 10, color: muted }}>{s()!.pending!.task} · {s()!.pending!.kind === "question" ? t("等待决定", "waiting") : t("等待批准", "waiting")}</Text>
           </View>
         ) : (
           <Text style={{ paddingHorizontal: 10, paddingVertical: 4, fontSize: 11.5, color: faint }}>{t("没有待办，agent 在自己推进", "Nothing to decide; the agent is working")}</Text>

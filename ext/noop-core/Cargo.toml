@@ -10,3 +10,8 @@ publish = false
 nsh-core = "0.8.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# The agent loop is async; the tests of `/approve` run it on a current-thread
+# runtime. Both features are already in the build through nsh-core.
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }

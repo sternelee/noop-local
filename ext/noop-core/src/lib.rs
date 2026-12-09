@@ -212,6 +212,16 @@ impl Default for PrWatch {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// The one card waiting for the owner. A `question` (an `ask_user` call) asks
+/// them to pick an option or answer in their own words; an `approval` gates a
+/// tool that runs only once they approve it. Older stores have only the
+/// first six fields; `load_pending` fills the rest in as an approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub id: String,
@@ -220,6 +230,18 @@ pub(crate) struct Pending {
     pub args: Value,
     pub summary: String,
     pub created: u64,
+    /// approval | question
+    #[serde(default)]
+    pub kind: String,
+    /// The short question on the card. For an approval, the summary.
+    #[serde(default)]
+    pub question: String,
+    /// What the owner can choose between; ids are matched case-insensitively.
+    #[serde(default)]
+    pub options: Vec<PendingOption>,
+    /// The option the model recommends, if any.
+    #[serde(default)]
+    pub recommendation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,9 +424,34 @@ fn save_tasks(root: &Path, tasks: &[Task]) -> Result<(), String> {
 }
 
 fn load_pending(root: &Path) -> Option<Pending> {
-    fs::read_to_string(pending_path(root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+    let text = fs::read_to_string(pending_path(root)).ok()?;
+    let mut pending: Pending = serde_json::from_str(&text).ok()?;
+    // A card written before options existed is a gated tool with Approve and
+    // Deny; it must keep working unchanged.
+    if pending.options.is_empty() {
+        pending.kind = "approval".to_owned();
+        pending.question = pending.summary.clone();
+        pending.options = approval_options();
+        pending.recommendation = None;
+    }
+    if pending.kind.is_empty() {
+        pending.kind = "approval".to_owned();
+    }
+    Some(pending)
+}
+
+/// The two choices on an approval card.
+fn approval_options() -> Vec<PendingOption> {
+    vec![
+        PendingOption {
+            id: "approve".to_owned(),
+            label: "Approve".to_owned(),
+        },
+        PendingOption {
+            id: "deny".to_owned(),
+            label: "Deny".to_owned(),
+        },
+    ]
 }
 
 fn save_pending(root: &Path, pending: Option<&Pending>) -> Result<(), String> {
@@ -813,27 +860,68 @@ async fn run_agent(
             return Ok(());
         };
 
-        if tools::needs_approval(&call) {
+        if call.tool == "ask_user" {
+            // A malformed question is a tool error like any other: the model
+            // sees why and asks again, and nothing blocks on a card.
+            let question = match tools::question(&call) {
+                Ok(question) => question,
+                Err(error) => {
+                    let result = format!("tool error: {error}");
+                    let _guard = lock();
+                    append_note(
+                        root,
+                        task,
+                        "tool",
+                        &format!("{} → {result}", tools::summary(&call)),
+                    )?;
+                    continue;
+                }
+            };
             let pending = Pending {
                 id: format!("P-{}", &message_id()[2..]),
                 task: task.to_owned(),
                 tool: call.tool.clone(),
                 args: call.args.clone(),
-                summary: tools::summary(&call),
+                summary: question.summary,
                 created: now_ms(),
+                kind: "question".to_owned(),
+                question: question.question,
+                options: question
+                    .options
+                    .into_iter()
+                    .map(|(id, label)| PendingOption { id, label })
+                    .collect(),
+                recommendation: question.recommendation,
             };
-            let _guard = lock();
-            if load_pending(root).is_some() {
-                return Err(pending_waiting_error());
-            }
-            save_pending(root, Some(&pending))?;
-            set_task_status(root, task, "waiting")?;
+            let note = if settings.locale.starts_with("zh") {
+                format!("需要你决定：{}", pending.question)
+            } else {
+                format!("Needs your decision: {}", pending.question)
+            };
+            wait_for_owner(root, task, &pending, &note)?;
+            return Ok(());
+        }
+
+        if tools::needs_approval(&call) {
+            let summary = tools::summary(&call);
+            let pending = Pending {
+                id: format!("P-{}", &message_id()[2..]),
+                task: task.to_owned(),
+                tool: call.tool.clone(),
+                args: call.args.clone(),
+                summary: summary.clone(),
+                created: now_ms(),
+                kind: "approval".to_owned(),
+                question: summary,
+                options: approval_options(),
+                recommendation: None,
+            };
             let note = if settings.locale.starts_with("zh") {
                 format!("需要你的批准：{}", pending.summary)
             } else {
                 format!("Needs your approval: {}", pending.summary)
             };
-            append_note(root, task, "system", &note)?;
+            wait_for_owner(root, task, &pending, &note)?;
             return Ok(());
         }
 
@@ -858,70 +946,166 @@ async fn run_agent(
     set_task_status(root, task, "failed")
 }
 
-/// Approves or denies the pending action and lets the model continue.
+/// Saves the card as the one waiting, marks its task `waiting` and notes why
+/// the run stopped. A second card must never replace the first.
+fn wait_for_owner(root: &Path, task: &str, pending: &Pending, note: &str) -> Result<(), String> {
+    let _guard = lock();
+    if load_pending(root).is_some() {
+        return Err(pending_waiting_error());
+    }
+    save_pending(root, Some(pending))?;
+    set_task_status(root, task, "waiting")?;
+    append_note(root, task, "system", note)
+}
+
+/// What the owner decided on the waiting card.
+#[derive(Debug, PartialEq)]
+enum Decision {
+    /// One of the card's options, by id.
+    Option(PendingOption),
+    /// Their own words.
+    Text(String),
+}
+
+/// Resolves the `/approve` body against the card: a `choice` equal to an
+/// option id (case-insensitively) picks it, any other non-empty `choice` is
+/// free text, and without a `choice` the `approve` flag maps onto an
+/// approval's two options.
+fn decide(pending: &Pending, choice: &str, approve: bool) -> Result<Decision, String> {
+    let choice = choice.trim();
+    if !choice.is_empty() {
+        if let Some(option) = pending
+            .options
+            .iter()
+            .find(|option| option.id.eq_ignore_ascii_case(choice))
+        {
+            return Ok(Decision::Option(option.clone()));
+        }
+        return Ok(Decision::Text(choice.to_owned()));
+    }
+    let fallback = if approve { "approve" } else { "deny" };
+    pending
+        .options
+        .iter()
+        .find(|option| option.id == fallback)
+        .cloned()
+        .map(Decision::Option)
+        .ok_or_else(|| {
+            if pending.kind == "question" {
+                "choose an option or answer in your own words".to_owned()
+            } else {
+                "approve or deny the action".to_owned()
+            }
+        })
+}
+
+/// Approves or denies the pending action, or answers its question, and lets
+/// the model continue.
 async fn approve_flow(body: String) -> Result<String, String> {
-    let input: Value = serde_json::from_str(&body).map_err(|e| format!("invalid approval: {e}"))?;
+    let root = ensure_dir()?;
+    approve_at(&root, &body).await
+}
+
+async fn approve_at(root: &Path, body: &str) -> Result<String, String> {
+    let input: Value = serde_json::from_str(body).map_err(|e| format!("invalid approval: {e}"))?;
     let id = input.get("id").and_then(Value::as_str).unwrap_or("");
     let approve = input
         .get("approve")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let root = ensure_dir()?;
-    let (pending, settings) = {
+    let choice = input.get("choice").and_then(Value::as_str).unwrap_or("");
+    let (pending, settings, decision) = {
         let _guard = lock();
         let pending =
-            load_pending(&root).ok_or_else(|| "no action is waiting for approval".to_owned())?;
+            load_pending(root).ok_or_else(|| "no action is waiting for approval".to_owned())?;
         if !id.is_empty() && pending.id != id {
             return Err("that action is no longer waiting".to_owned());
         }
-        save_pending(&root, None)?;
-        (pending, load_settings(&root))
+        // Resolve before clearing, so an answer that fits nothing leaves the
+        // card on screen.
+        let decision = decide(&pending, choice, approve)?;
+        save_pending(root, None)?;
+        (pending, load_settings(root), decision)
     };
+    let zh = settings.locale.starts_with("zh");
 
     let call = tools::ToolCall {
         tool: pending.tool.clone(),
         args: pending.args.clone(),
     };
-    let result = if approve {
-        run_tool(&settings, &call).await
-    } else {
-        if settings.locale.starts_with("zh") {
-            "你拒绝了这次操作。"
-        } else {
-            "The owner denied this action."
+    let result = if pending.kind == "question" {
+        // A question runs no tool: the owner's answer is the whole result.
+        match decision {
+            Decision::Option(option) => {
+                if zh {
+                    format!("你选择了 {}：{}。", option.id, option.label)
+                } else {
+                    format!("You chose {}: {}.", option.id, option.label)
+                }
+            }
+            Decision::Text(text) => {
+                if zh {
+                    format!("你的回答：{text}")
+                } else {
+                    format!("Your answer: {text}")
+                }
+            }
         }
-        .to_owned()
+    } else {
+        let approved = matches!(&decision, Decision::Option(option) if option.id == "approve");
+        if approved {
+            run_tool(&settings, &call).await
+        } else {
+            let mut result = if zh {
+                "你拒绝了这次操作。".to_owned()
+            } else {
+                "The owner denied this action.".to_owned()
+            };
+            if let Decision::Text(text) = &decision {
+                result.push_str(&if zh {
+                    format!(" 意见：{text}")
+                } else {
+                    format!(" Note: {text}")
+                });
+            }
+            result
+        }
     };
     {
         let _guard = lock();
-        record_task_pr(&root, &pending.task, &call, &result)?;
+        record_task_pr(root, &pending.task, &call, &result)?;
+        let label = if pending.question.is_empty() {
+            &pending.summary
+        } else {
+            &pending.question
+        };
         append_note(
-            &root,
+            root,
             &pending.task,
             "tool",
-            &format!("{} → {result}", pending.summary),
+            &format!("{label} → {result}"),
         )?;
-        set_task_status(&root, &pending.task, "active")?;
+        set_task_status(root, &pending.task, "active")?;
     }
     let agent = {
         let _guard = lock();
-        load_tasks(&root)
+        load_tasks(root)
             .iter()
             .find(|task| task.id == pending.task)
             .map(|task| task.agent.clone())
             .unwrap_or_default()
     };
-    if let Err(error) = run_agent(&root, &settings, &pending.task, &agent).await {
+    if let Err(error) = run_agent(root, &settings, &pending.task, &agent).await {
         let _guard = lock();
-        let note = if settings.locale.starts_with("zh") {
+        let note = if zh {
             format!("agent 停止：{error}")
         } else {
             format!("The agent stopped: {error}")
         };
-        append_note(&root, &pending.task, "system", &note)?;
-        set_task_status(&root, &pending.task, "failed")?;
+        append_note(root, &pending.task, "system", &note)?;
+        set_task_status(root, &pending.task, "failed")?;
     }
-    state_json_at(&root)
+    state_json_at(root)
 }
 
 /// The PR inbox: read-only, and never a reason to poll by itself.
@@ -1655,6 +1839,216 @@ mod tests {
         let state = startup_at(&dir).unwrap();
         let value: Value = serde_json::from_str(&state).unwrap();
         assert_eq!(value["messages"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn question_pending(task: &str) -> Pending {
+        Pending {
+            id: "P-1".to_owned(),
+            task: task.to_owned(),
+            tool: "ask_user".to_owned(),
+            args: json!({"question": "Merge acme/app#42 now?"}),
+            summary: "CI is green.".to_owned(),
+            created: 1,
+            kind: "question".to_owned(),
+            question: "Merge acme/app#42 now?".to_owned(),
+            options: vec![
+                PendingOption {
+                    id: "A".to_owned(),
+                    label: "Merge now (squash)".to_owned(),
+                },
+                PendingOption {
+                    id: "B".to_owned(),
+                    label: "Wait for Dan's review".to_owned(),
+                },
+            ],
+            recommendation: Some("A".to_owned()),
+        }
+    }
+
+    fn approval_pending(task: &str) -> Pending {
+        Pending {
+            id: "P-1".to_owned(),
+            task: task.to_owned(),
+            tool: "write_file".to_owned(),
+            args: json!({"path": "note.txt", "content": "approved"}),
+            summary: "write_file · note.txt · 8 bytes".to_owned(),
+            created: 1,
+            kind: "approval".to_owned(),
+            question: "write_file · note.txt · 8 bytes".to_owned(),
+            options: approval_options(),
+            recommendation: None,
+        }
+    }
+
+    /// English settings over a workspace inside `dir`, so tool results and
+    /// notes read the same in every test environment.
+    fn english_settings(dir: &Path) -> Settings {
+        Settings {
+            workspace: dir.join("workspace").display().to_string(),
+            locale: "en".to_owned(),
+            ..Settings::default()
+        }
+    }
+
+    /// A task left `waiting` on `pending`, as the agent loop leaves it.
+    fn waiting_on(dir: &Path, pending: &Pending) {
+        fs::create_dir_all(dir.join("workspace")).unwrap();
+        save_settings_file(dir, &english_settings(dir)).unwrap();
+        create_task(dir, "Merge the PR".to_owned());
+        set_task_status(dir, &pending.task, "waiting").unwrap();
+        save_pending(dir, Some(pending)).unwrap();
+    }
+
+    fn tool_notes(dir: &Path) -> Vec<String> {
+        load_messages(dir)
+            .into_iter()
+            .filter(|message| message.role == "tool")
+            .map(|message| message.text)
+            .collect()
+    }
+
+    #[test]
+    fn an_old_pending_record_loads_as_an_approval_card() {
+        let dir = temp_root("pending-old");
+        let old = r#"{"id":"P-1","task":"T-0001","tool":"run_shell","args":{"command":"ls"},"summary":"run_shell · ls · cwd .","created":1}"#;
+        write_atomic(&pending_path(&dir), old).unwrap();
+
+        let pending = load_pending(&dir).unwrap();
+        assert_eq!(pending.kind, "approval");
+        assert_eq!(pending.question, "run_shell · ls · cwd .");
+        assert_eq!(pending.summary, "run_shell · ls · cwd .");
+        assert_eq!(pending.options.len(), 2);
+        assert_eq!(pending.options[0].id, "approve");
+        assert_eq!(pending.options[0].label, "Approve");
+        assert_eq!(pending.options[1].id, "deny");
+        assert_eq!(pending.options[1].label, "Deny");
+        assert!(pending.recommendation.is_none());
+
+        // Saving writes the new shape, which loads back unchanged.
+
+        save_pending(&dir, Some(&pending)).unwrap();
+        let again = load_pending(&dir).unwrap();
+        assert_eq!(again.kind, "approval");
+        assert_eq!(again.options.len(), 2);
+        assert_eq!(again.question, "run_shell · ls · cwd .");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_decision_is_resolved_against_the_cards_options() {
+        let question = question_pending("T-0001");
+        let b = PendingOption {
+            id: "B".to_owned(),
+            label: "Wait for Dan's review".to_owned(),
+        };
+        // Option ids match case-insensitively, and the choice is trimmed.
+        assert_eq!(decide(&question, "B", false).unwrap(), Decision::Option(b.clone()));
+        assert_eq!(decide(&question, "  b ", true).unwrap(), Decision::Option(b));
+        assert_eq!(
+            decide(&question, "Ask Dan first", false).unwrap(),
+            Decision::Text("Ask Dan first".to_owned())
+        );
+        // The approve flag only knows an approval's two options.
+        assert!(decide(&question, "", true).is_err());
+
+        let approval = approval_pending("T-0001");
+        let approve = approval.options[0].clone();
+        let deny = approval.options[1].clone();
+        assert_eq!(decide(&approval, "", true).unwrap(), Decision::Option(approve.clone()));
+        assert_eq!(decide(&approval, "", false).unwrap(), Decision::Option(deny));
+        assert_eq!(decide(&approval, "Approve", false).unwrap(), Decision::Option(approve));
+        assert_eq!(
+            decide(&approval, "not yet", true).unwrap(),
+            Decision::Text("not yet".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn choosing_an_option_records_the_choice_and_resumes_the_agent() {
+        let dir = temp_root("choose-option");
+        waiting_on(&dir, &question_pending("T-0001"));
+
+        let state = approve_at(&dir, r#"{"id":"P-1","choice":"B"}"#)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&state).unwrap();
+        assert!(value["pending"].is_null());
+        assert_eq!(value["tasks"][0]["status"], "done");
+        assert_eq!(
+            tool_notes(&dir),
+            ["Merge acme/app#42 now? → You chose B: Wait for Dan's review."]
+        );
+        // The run resumed: the provider (the unconfigured stub) answered.
+        assert!(load_messages(&dir).iter().any(|message| message.role == "assistant"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_approve_flag_still_runs_the_tool() {
+        let dir = temp_root("approve-flag");
+        waiting_on(&dir, &approval_pending("T-0001"));
+
+        approve_at(&dir, r#"{"id":"P-1","approve":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("workspace/note.txt")).unwrap(),
+            "approved"
+        );
+        assert_eq!(
+            tool_notes(&dir),
+            ["write_file · note.txt · 8 bytes → wrote 8 bytes to note.txt"]
+        );
+        assert!(load_pending(&dir).is_none());
+        assert_eq!(load_tasks(&dir)[0].status, "done");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_choice_matching_no_option_is_the_owners_answer() {
+        let dir = temp_root("free-answer");
+        waiting_on(&dir, &question_pending("T-0001"));
+
+        approve_at(&dir, r#"{"id":"P-1","choice":"Ask Dan first, then merge."}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            tool_notes(&dir),
+            ["Merge acme/app#42 now? → Your answer: Ask Dan first, then merge."]
+        );
+        assert_eq!(load_tasks(&dir)[0].status, "done");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn free_text_on_an_approval_is_a_denial_with_a_note() {
+        let dir = temp_root("deny-note");
+        waiting_on(&dir, &approval_pending("T-0001"));
+
+        approve_at(&dir, r#"{"id":"P-1","choice":"not in this release"}"#)
+            .await
+            .unwrap();
+        assert!(!dir.join("workspace/note.txt").exists());
+        assert_eq!(
+            tool_notes(&dir),
+            ["write_file · note.txt · 8 bytes → The owner denied this action. Note: not in this release"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_fits_nothing_leaves_the_card_waiting() {
+        let dir = temp_root("unanswered");
+        waiting_on(&dir, &question_pending("T-0001"));
+
+        let error = approve_at(&dir, r#"{"id":"P-1","approve":true}"#)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "choose an option or answer in your own words");
+        assert_eq!(load_pending(&dir).unwrap().id, "P-1");
+        assert_eq!(load_tasks(&dir)[0].status, "waiting");
+        assert!(tool_notes(&dir).is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }
