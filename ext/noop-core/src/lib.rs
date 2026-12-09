@@ -179,6 +179,15 @@ pub(crate) struct PrWatch {
     pub checked: u64,
     pub last_task: u64,
     pub note: String,
+    /// The head commit the agent last ran against. A PR whose head has not
+    /// moved is not reviewed twice, however many comments it collects.
+    pub reviewed_head: String,
+    /// The last CI verdict, for the row's note: none | pending | failing |
+    /// green. Empty on stores written before this field existed.
+    pub ci: String,
+    /// The last task this watch created, so an approval waiting on that task
+    /// holds back this watch only.
+    pub task: String,
 }
 
 impl Default for PrWatch {
@@ -196,6 +205,9 @@ impl Default for PrWatch {
             checked: 0,
             last_task: 0,
             note: String::new(),
+            reviewed_head: String::new(),
+            ci: String::new(),
+            task: String::new(),
         }
     }
 }
@@ -1010,8 +1022,13 @@ async fn prs_poll_flow() -> Result<String, String> {
         if watch.status == "done" {
             continue;
         }
-        if pending.is_some() {
-            // One approval slot: do not start another PR task behind it.
+        // One approval slot, but it only holds back the watch whose own task
+        // is waiting. An unrelated PR must not freeze behind it.
+        if pending
+            .as_ref()
+            .is_some_and(|waiting| !watch.task.is_empty() && waiting.task == watch.task)
+        {
+            watch.note = "waiting for your approval".to_owned();
             continue;
         }
         if watch.status == "waiting" {
@@ -1028,16 +1045,24 @@ async fn prs_poll_flow() -> Result<String, String> {
                 let fingerprint = snapshot.fingerprint();
                 watch.checked = now_ms();
                 watch.pr_updated = snapshot.updated.clone();
+                watch.ci = snapshot.checks_state().label().to_owned();
                 watch.note.clear();
                 if snapshot.state != "OPEN" {
                     watch.fingerprint = fingerprint;
                     watch.status = "done".to_owned();
                     watch.note = "PR is closed".to_owned();
+                } else if !snapshot.wake_ready() {
+                    // CI is still running. The verdict is part of the
+                    // fingerprint, so the transition to green or red is what
+                    // wakes the agent: do not spend a run guessing mid-CI.
+                    watch.status = "watching".to_owned();
+                    watch.note = format!("{} · waiting for CI", snapshot.ci_summary());
                 } else if watch.fingerprint.is_empty() {
                     // A PR watched for the first time may already need work:
                     // run the assigned agent now, then only on later changes.
                     if changed.is_empty() {
                         watch.fingerprint = fingerprint;
+                        watch.reviewed_head = snapshot.head.clone();
                         watch.title = snapshot.title.clone();
                         watch.last_task = now_ms();
                         watch.status = "working".to_owned();
@@ -1051,6 +1076,7 @@ async fn prs_poll_flow() -> Result<String, String> {
                 {
                     if changed.is_empty() {
                         watch.fingerprint = fingerprint;
+                        watch.reviewed_head = snapshot.head.clone();
                         watch.title = snapshot.title.clone();
                         watch.last_task = now_ms();
                         watch.status = "working".to_owned();
@@ -1074,6 +1100,7 @@ async fn prs_poll_flow() -> Result<String, String> {
             }
         }
     }
+
     {
         let _guard = lock();
         save_polled_prs(&root, &watches)?;
@@ -1092,15 +1119,46 @@ async fn prs_poll_flow() -> Result<String, String> {
             let title = format!("PR #{} · {}", watch.number, snapshot.title);
             let task = create_task_for(&root, title, watch.agent.clone());
             set_task_pr(&root, &task.id, &watch.url)?;
+            // Record which task this watch started, so an approval waiting on
+            // it holds back this watch only.
+            let mut prs = load_prs(&root);
+            if let Some(saved) = prs.iter_mut().find(|saved| saved.id == watch.id) {
+                saved.task = task.id.clone();
+                save_prs(&root, &prs)?;
+            }
             let prompt = if settings.locale.starts_with("zh") {
                 format!(
-                    "处理 GitHub PR #{}（{}）：{}\n{}\n\n这是你接管的 PR。先用 gh 查看 diff、评论和检查结果，再做最小修改、运行相关测试，并推送或更新这个 PR。写文件或运行命令前先请求批准。",
-                    watch.number, watch.repo, snapshot.title, watch.url
+                    "审查 GitHub PR #{}（{}）：{}\n{}\n\n\
+这是你接管的 PR。先判断它该不该合，再决定要不要动手：\n\
+1. 用 gh 读 diff、评论和检查结果。CI 状态：{}。\n\
+2. 判断：这个改动是否必要、是否最小、是否符合仓库风格？有没有会出问题的地方？\n\
+3. 需要修改就做最小修改、跑相关测试、推送；不需要修改就什么都不动。\n\
+4. 用 pr_comment 把你的结论写到 PR 上（发现的问题带 file:line，写清你跑了什么、结果如何）。\n\
+5. 向 owner 报告：PR 链接、你的判断、测试结果、还有什么没验证。\n\
+\n\
+合并、approve、request-changes 都是 owner 的决定，不要自己做。写文件或运行命令前先请求批准。",
+                    watch.number,
+                    watch.repo,
+                    snapshot.title,
+                    watch.url,
+                    snapshot.ci_summary()
                 )
             } else {
                 format!(
-                    "Resolve GitHub PR #{} in {}: {}\n{}\n\nThis PR was assigned to you. Inspect its diff, comments and checks with gh, make the smallest fix, run the relevant tests, and push/update the PR. Ask for approval before writing files or running commands.",
-                    watch.number, watch.repo, snapshot.title, watch.url
+                    "Review GitHub PR #{} in {}: {}\n{}\n\n\
+This PR was assigned to you. Decide whether it should land before touching it:\n\
+1. Read the diff, comments and checks with gh. CI state: {}.\n\
+2. Judge it: is the change wanted, minimal and consistent with the codebase? What could go wrong?\n\
+3. If it needs work, make the smallest fix, run the relevant tests and push. If it does not, change nothing.\n\
+4. Post your verdict on the PR with pr_comment (findings with file:line, what you ran, what came back).\n\
+5. Report to the owner: the PR link, your verdict, test results, and anything you could not verify.\n\
+\n\
+Merging, approving and requesting changes are the owner's decisions, never yours. Ask for approval before writing files or running commands.",
+                    watch.number,
+                    watch.repo,
+                    snapshot.title,
+                    watch.url,
+                    snapshot.ci_summary()
                 )
             };
             append_note(&root, &task.id, "user", &prompt)?;

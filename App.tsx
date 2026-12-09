@@ -15,7 +15,7 @@ type Role = "user" | "assistant" | "system" | "tool";
 type Message = { id: string; ts: number; role: Role; text: string; task?: string };
 type Task = { id: string; title: string; status: "active" | "waiting" | "done" | "failed" | string; created: number; updated: number; pr?: string; agent?: string };
 type PrItem = { repo: string; number: number; title: string; url: string; updated: string; draft: boolean };
-type PrWatch = { id: string; repo: string; number: number; title: string; url: string; agent: string; status: string; fingerprint: string; pr_updated: string; checked: number; last_task: number; note: string };
+type PrWatch = { id: string; repo: string; number: number; title: string; url: string; agent: string; status: string; fingerprint: string; pr_updated: string; checked: number; last_task: number; note: string; reviewed_head: string; ci: string; task: string };
 type Pending = { id: string; task: string; tool: string; args: Record<string, unknown>; summary: string; created: number };
 type Routine = { id: string; name: string; prompt: string; updated: number };
 type Settings = { display_name: string; workspace: string; provider: string; model: string; api_base: string; api_key: string; locale: string; youtrack_url?: string; youtrack_token?: string };
@@ -1306,6 +1306,22 @@ function App() {
                               <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${watch.repo}#${watch.number}`}</Text>
                             </Link>
                             <Text style={{ fontSize: 10.5, color, fontWeight: "600" }}>{label}</Text>
+                            {watch.ci ? (
+                              <Text
+                                testID={`pr-ci-${watch.number}`}
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: "600",
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 1,
+                                  borderRadius: 5,
+                                  color: watch.ci === "failing" ? token("destructive") : watch.ci === "green" ? token("up") : muted,
+                                  backgroundColor: watch.ci === "failing" ? token("destructive-tint") : inset,
+                                }}
+                              >
+                                {watch.ci === "green" ? t("CI 通过", "CI green") : watch.ci === "failing" ? t("CI 失败", "CI red") : watch.ci === "pending" ? t("CI 运行中", "CI running") : t("无 CI", "No CI")}
+                              </Text>
+                            ) : null}
                             <View style={{ flex: 1 }} />
                             <Text style={{ fontSize: 10.5, color: muted }}>{agentLabel(watch.agent)}</Text>
                           </View>

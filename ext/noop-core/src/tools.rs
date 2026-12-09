@@ -36,6 +36,7 @@ Tools:
 - write_file {"path": "...", "content": "..."}: create or replace a file. The owner must approve it.
 - run_shell {"command": "...", "cwd": "..."}: run a shell command in the workspace. The owner must approve it.
 - open_pull_request {"title": "...", "body": "...", "base": "...", "draft": false}: open a GitHub pull request from the current branch with the `gh` CLI. The owner must approve it.
+- pr_comment {"repo": "owner/name", "number": 42, "body": "..."}: post a review comment on a pull request with the `gh` CLI. The owner must approve it. Use it for your verdict on a PR; approving, requesting changes and merging are the owner's decisions and have no tool.
 - youtrack_issue {"id": "WATI-123"}: read a YouTrack ticket (description, fields, comments).
 - youtrack_search {"query": "..."}: search YouTrack tickets with a query.
 - youtrack_comment {"id": "WATI-123", "text": "..."}: comment on a YouTrack ticket. The owner must approve it.
@@ -47,7 +48,7 @@ After a tool runs, its result is sent back and you are asked again. Use another 
 pub(crate) fn needs_approval(call: &ToolCall) -> bool {
     matches!(
         call.tool.as_str(),
-        "write_file" | "run_shell" | "open_pull_request"
+        "write_file" | "run_shell" | "open_pull_request" | "pr_comment"
             | "youtrack_comment" | "youtrack_state"
     )
 }
@@ -68,6 +69,17 @@ pub(crate) fn summary(call: &ToolCall) -> String {
         }
         "open_pull_request" => {
             format!("open_pull_request · {}", arg(call, "title").unwrap_or("?"))
+        }
+        "pr_comment" => {
+            let repo = arg(call, "repo").unwrap_or("?");
+            let number = call
+                .args
+                .get("number")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            let body: String = arg(call, "body").unwrap_or("").chars().take(80).collect();
+            format!("pr_comment · {repo}#{number} · {body}…")
         }
         "youtrack_comment" => {
             let id = arg(call, "id").unwrap_or("?");
@@ -168,6 +180,7 @@ pub(crate) fn execute(settings: &Settings, call: &ToolCall) -> Result<String, St
         "write_file" => write_file(&root, call),
         "run_shell" => run_shell(&root, call),
         "open_pull_request" => open_pull_request(&root, call),
+        "pr_comment" => pr_comment(&root, call),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -337,8 +350,28 @@ fn open_pull_request(root: &Path, call: &ToolCall) -> Result<String, String> {
     Ok(truncate(text.trim().to_owned(), 2_000))
 }
 
-fn run_shell(root: &Path, call: &ToolCall) -> Result<String, String> {
-    let command = arg(call, "command")
+/// Posts a review comment on a pull request. This is the agent's only PR write:
+/// approving, requesting changes and merging stay the owner's decisions, so
+/// there is no tool for them.
+fn pr_comment(root: &Path, call: &ToolCall) -> Result<String, String> {
+    let repo = arg(call, "repo")
+        .map(|repo| repo.trim().to_owned())
+        .filter(|repo| !repo.is_empty())
+        .ok_or_else(|| "pr_comment needs a repo as owner/name".to_owned())?;
+    let number = call
+        .args
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|number| *number > 0)
+        .ok_or_else(|| "pr_comment needs a PR number".to_owned())?;
+    let body = arg(call, "body").unwrap_or("");
+    if body.trim().is_empty() {
+        return Err("pr_comment needs a body".to_owned());
+    }
+    crate::github::comment(root, &repo, number, body)
+}
+
+fn run_shell(root: &Path, call: &ToolCall) -> Result<String, String> {    let command = arg(call, "command")
         .filter(|c| !c.trim().is_empty())
         .ok_or_else(|| "run_shell needs a command".to_owned())?;
     let cwd = match arg(call, "cwd").filter(|c| !c.trim().is_empty()) {
@@ -574,8 +607,42 @@ mod tests {
     }
 
     #[test]
-    fn youtrack_tools_split_reads_from_writes() {
-        assert!(!needs_approval(&call("youtrack_issue", serde_json::json!({"id":"WATI-1"}))));
+    #[test]
+    fn a_pr_comment_needs_approval_and_has_no_merge_tool() {
+        let comment = call(
+            "pr_comment",
+            serde_json::json!({"repo": "acme/app", "number": 42, "body": "Verdict: looks good, one nit in src/lib.rs:88"}),
+        );
+        assert!(needs_approval(&comment));
+        assert_eq!(
+            summary(&comment),
+            "pr_comment · acme/app#42 · Verdict: looks good, one nit in src/lib.rs:88…"
+        );
+
+        // The three PR decisions that must stay the owner's have no tool at all.
+        let dir = temp_dir("pr-comment-merge");
+        let settings = settings(&dir);
+        for tool in ["pr_merge", "pr_approve", "pr_request_changes"] {
+            let call = call(tool, serde_json::json!({"repo": "acme/app", "number": 42}));
+            assert!(execute(&settings, &call).is_err(), "{tool} must not exist");
+        }
+    }
+
+    #[test]
+    fn a_pr_comment_needs_a_repo_a_number_and_a_body() {
+        let dir = temp_dir("pr-comment-args");
+        let settings = settings(&dir);
+        let missing_repo = call("pr_comment", serde_json::json!({"number": 42, "body": "x"}));
+        assert!(execute(&settings, &missing_repo).is_err());
+        let bad_repo = call("pr_comment", serde_json::json!({"repo": "acme", "number": 42, "body": "x"}));
+        assert!(execute(&settings, &bad_repo).is_err());
+        let missing_number = call("pr_comment", serde_json::json!({"repo": "acme/app", "body": "x"}));
+        assert!(execute(&settings, &missing_number).is_err());
+        let empty_body = call("pr_comment", serde_json::json!({"repo": "acme/app", "number": 42, "body": "  "}));
+        assert!(execute(&settings, &empty_body).is_err());
+    }
+
+    fn youtrack_tools_split_reads_from_writes() {        assert!(!needs_approval(&call("youtrack_issue", serde_json::json!({"id":"WATI-1"}))));
         assert!(!needs_approval(&call("youtrack_search", serde_json::json!({"query":"x"}))));
 
         let comment = call(

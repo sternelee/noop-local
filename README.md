@@ -30,6 +30,12 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
   app is open. A changed PR creates a task assigned to the chosen agent, so writes and shell commands still wait for
   local approval. Closing the app stops the timer; there is no daemon. A search box narrows the list by repo, number or title,
   and the title and the `repo#number` chip open the PR in the browser (watched rows too).
+  What counts as a change is the head commit, the draft flag, the review decision, the merge state and the CI verdict —
+  **not** `updatedAt`, so a comment cannot wake the agent. CI decides *when* it runs: while any check is still running the
+  poller waits, and the transition to green or red is what wakes it. A PR whose head has not moved is not reviewed twice.
+  The agent's job is a verdict, not a patch: it reads the diff, comments and checks, fixes only what needs fixing, and
+  posts its findings with `pr_comment`. Approving, requesting changes and merging have no tool at all — those stay the
+  owner's decisions. An approval waiting on one PR's task holds back that watch only, not every watch.
 - **YouTrack tickets**: the Tickets screen lists the unresolved tickets assigned to the owner (`/tickets/inbox`), with the
   actionable ones (`1. Open`, `2.1 In Progress`) first. Taking one over creates a task for the picked agent with a fixed
   step-by-step prompt (read the ticket, pick the repo, branch, implement, PR, comment, move to Code Review). The model
