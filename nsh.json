@@ -19,7 +19,12 @@
         "*"
       ]
     },
-    "application": true
+    "application": true,
+    "openUrl": {
+      "schemes": [
+        "https"
+      ]
+    }
   },
   "icon": "icon.png",
   "macos": {

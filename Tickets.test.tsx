@@ -53,6 +53,16 @@ test("the inbox lists tickets and taking one over starts a task for the picked a
   expect(app.texts()).toContain("WATI");
   expect(app.texts()).toContain("2026-01-02 03:04");
 
+  // The filter narrows the list at once; the empty section says so.
+  await app.type("id:ticket-filter", "Older");
+  await app.waitUntil(() => app.shows("id:ticket-item-WATI-124") && !app.shows("id:ticket-item-WATI-123"));
+  expect(app.texts()).toContain("No tickets match the filter.");
+  await app.clear("id:ticket-filter");
+  await app.waitUntil(() => app.shows("id:ticket-item-WATI-123"));
+  // The title opens the ticket in the browser.
+  await app.press("id:ticket-title-WATI-123");
+  expect(app.openedUrls()).toContain("https://mock.local/issue/WATI-123");
+
   // Picking an agent repaints the chip at once, without a page switch.
   const styleOf = (selector: string) => JSON.stringify(app.viewStyle(selector));
   const localBefore = styleOf("id:ticket-agent-WATI-123-local");

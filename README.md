@@ -28,12 +28,14 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
 - **PR review inbox** (`prs.json`): `gh search prs --review-requested=@me` lists PRs waiting for the owner. Only a PR
   the owner explicitly takes over is written to `prs.json`; only those entries are polled, every 60 seconds while the
   app is open. A changed PR creates a task assigned to the chosen agent, so writes and shell commands still wait for
-  local approval. Closing the app stops the timer; there is no daemon.
+  local approval. Closing the app stops the timer; there is no daemon. A search box narrows the list by repo, number or title,
+  and the title and the `repo#number` chip open the PR in the browser (watched rows too).
 - **YouTrack tickets**: the Tickets screen lists the unresolved tickets assigned to the owner (`/tickets/inbox`), with the
   actionable ones (`1. Open`, `2.1 In Progress`) first. Taking one over creates a task for the picked agent with a fixed
   step-by-step prompt (read the ticket, pick the repo, branch, implement, PR, comment, move to Code Review). The model
   reads tickets with `youtrack_issue` / `youtrack_search` at once; `youtrack_comment` and `youtrack_state` wait for the
-  owner's approval. The token comes from Settings or `YOUTRACK_TOKEN` and never appears in errors or tool output.
+  owner's approval. The token comes from Settings or `YOUTRACK_TOKEN` and never appears in errors or tool output. A search
+  box narrows the list by id, title, state or project; a title opens the ticket in the browser.
 - **Tasks** (`T-0001`, …) recorded for every message, with `active` / `waiting` / `done` / `failed`; **approvals**
   (`P-…`) shown in the chat. The Tasks page shows the waiting status. A failed task has a **Retry** button that sends
   its message again as a new task. On startup, tasks left `active` (or waiting without an approval) are marked failed
@@ -59,7 +61,6 @@ the real UI with the headless runner's network stub, so no API key or external n
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
 
 ## Layout
-
 ```text
 App.tsx                    chat, tasks, routines and settings UI
 ext/noop-core/src/lib.rs   local store, memory, routines, tasks, approvals, agent loop

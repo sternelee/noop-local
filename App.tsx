@@ -3,7 +3,7 @@
 // nothing else. The UI deliberately stays small while the local agent runtime
 // (model providers, tools, tasks, memory, routines) is built on top of this store.
 import { InputStyle, mount, safeArea, Scroll, signal, Text, token, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, Link } from "nsh/base";
 import { Icon as NshIcon } from "nsh-icon";
 import {
   ArrowUp, ChevronLeft, Database, Folder, GitPullRequest, Info, LayoutGrid, ListTodo, MessageCircle,
@@ -137,6 +137,22 @@ function App() {
   const ticketAgents = signal<Record<string, string>>({});
   const ticketLoading = signal(false);
   const ticketError = signal<string | null>(null);
+  const prFilter = signal("");
+  const ticketFilter = signal("");
+
+  const filterText = (text: string, query: string) => text.toLowerCase().includes(query.trim().toLowerCase());
+  const filteredPrItems = () => {
+    const items = prItems();
+    const query = prFilter();
+    return query.trim() ? items.filter((pr) => filterText(`${pr.repo}#${pr.number} ${pr.title}`, query)) : items;
+  };
+  const filteredTickets = (actionable: boolean) => {
+    const items = ticketItems().filter((ticket) => ticket.actionable === actionable);
+    const query = ticketFilter();
+    return query.trim()
+      ? items.filter((ticket) => filterText(`${ticket.id} ${ticket.summary} ${ticket.state} ${ticket.project}`, query))
+      : items;
+  };
 
   const zh = () => (state()?.settings.locale ?? "zh").startsWith("zh");
   const t = (cn: string, en: string) => (zh() ? cn : en);
@@ -652,6 +668,27 @@ function App() {
     </View>
   );
 
+  const FilterInput = (props: { testID: string; value: () => string; onChange: (value: string) => void; placeholder: string }) => (
+    <Input
+      testID={props.testID}
+      value={props.value()}
+      placeholder={props.placeholder}
+      onChange={({ value }) => props.onChange(value)}
+      style={{
+        width: 260,
+        minHeight: 30,
+        paddingHorizontal: 10,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: border,
+        backgroundColor: field,
+        color: fg,
+        fontSize: 12.5,
+      }}
+    />
+  );
+
+
   const ErrorNote = () =>
     error() ? (
       <View selectable style={{ padding: 10, borderRadius: 8, backgroundColor: token("destructive-tint") }}>
@@ -779,7 +816,9 @@ function App() {
           <View style={{ flex: 1 }} />
           <Text style={{ fontSize: 10.5, color: faint }}>{ticket.updated.replace("T", " ").slice(0, 16)}</Text>
         </View>
-        <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19 }}>{ticket.summary}</Text>
+        <Link testID={`ticket-title-${ticket.id}`} href={ticket.url} title={ticket.url} hoverStyle={{ opacity: 0.72 }} accessibilityHint={t("在浏览器中打开", "Opens in the browser")}>
+          <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19, textDecorationLine: "underline", textDecorationColor: token("accent"), textUnderlineOffset: 3 }}>{ticket.summary}</Text>
+        </Link>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <Text style={{ fontSize: 11, color: muted }}>{t("指定 agent", "Agent")}</Text>
           <Each of={PR_AGENTS} key={(choice) => choice.id}>
@@ -1179,6 +1218,10 @@ function App() {
                   <Button label={prPolling() ? t("检查中…", "Checking…") : t("立即检查已接管", "Check watched now")} onPress={() => void pollWatched()} disabled={prPolling() || !(s()?.prs.length ?? 0)} testID="pr-poll" />
                   <Text style={{ fontSize: 11.5, color: muted }}>{t("App 打开时每 60 秒检查一次", "Checks every 60s while the app is open")}</Text>
                 </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
+                  <FilterInput testID="pr-filter" value={() => prFilter()} onChange={(v) => prFilter.set(v)} placeholder={t("搜索仓库、编号、标题…", "Search repo, number, title…")} />
+                  {prFilter().trim() ? <Text style={{ fontSize: 11.5, color: muted }}>{t("匹配", "Matches")} {filteredPrItems().length}</Text> : null}
+                </View>
                 {prError() ? (
                   <View selectable style={{ padding: 10, borderRadius: 8, backgroundColor: token("destructive-tint") }}>
                     <Text style={{ fontSize: 12, color: token("destructive"), lineHeight: 18 }}>{prError()}</Text>
@@ -1192,8 +1235,8 @@ function App() {
                       {prLoading() ? t("正在读取 GitHub…", "Reading GitHub…") : t("还没有读取。点“刷新 inbox”从 gh 拉取 review-requested PR。", "Nothing loaded yet. Refresh to read review-requested PRs through gh.")}
                     </Text>
                   </View>
-                ) : (
-                  <Each of={prItems()} key={(item) => item.url}>
+                ) : filteredPrItems().length ? (
+                  <Each of={filteredPrItems()} key={(item) => item.url}>
                     {(item) => {
                       const pr = item();
                       // Read inside the attribute expressions below, not once here: NSH
@@ -1203,12 +1246,16 @@ function App() {
                       return (
                         <View testID={`pr-item-${pr.number}`} style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: field, gap: 8 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                            <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${pr.repo}#${pr.number}`}</Text>
+                            <Link testID={`pr-ref-${pr.number}`} href={pr.url} title={pr.url} hoverStyle={{ opacity: 0.7 }}>
+                              <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${pr.repo}#${pr.number}`}</Text>
+                            </Link>
                             {pr.draft ? <Text style={{ fontSize: 10, color: token("warn"), fontWeight: "600" }}>DRAFT</Text> : null}
                             <View style={{ flex: 1 }} />
                             <Text style={{ fontSize: 10.5, color: faint }}>{pr.updated.replace("T", " ").slice(0, 16)}</Text>
                           </View>
-                          <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19 }}>{pr.title}</Text>
+                          <Link testID={`pr-title-${pr.number}`} href={pr.url} title={pr.url} hoverStyle={{ opacity: 0.72 }} accessibilityHint={t("在浏览器中打开", "Opens in the browser")}>
+                            <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19, textDecorationLine: "underline", textDecorationColor: token("accent"), textUnderlineOffset: 3 }}>{pr.title}</Text>
+                          </Link>
                           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                             <Text style={{ fontSize: 11, color: muted }}>{t("指定 agent", "Agent")}</Text>
                             <Each of={PR_AGENTS} key={(choice) => choice.id}>
@@ -1236,6 +1283,10 @@ function App() {
                       );
                     }}
                   </Each>
+                ) : (
+                  <View style={{ padding: 16, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: inset }}>
+                    <Text style={{ fontSize: 13, color: muted, lineHeight: 19 }}>{t("没有匹配的 PR", "No PRs match the filter.")}</Text>
+                  </View>
                 )}
 
                 <Text style={{ paddingTop: 10, fontSize: 14.5, fontWeight: "600", color: fg }}>{t("已接管", "Watched")}{s()?.prs.length ? ` · ${s()!.prs.length}` : ""}</Text>
@@ -1251,12 +1302,16 @@ function App() {
                         <View testID={`pr-watched-${watch.number}`} style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: line, backgroundColor: inset, gap: 6 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                             <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color }} />
-                            <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${watch.repo}#${watch.number}`}</Text>
+                            <Link testID={`pr-watched-ref-${watch.number}`} href={watch.url} title={watch.url} hoverStyle={{ opacity: 0.7 }}>
+                              <Text style={{ fontSize: 11, color: muted, fontFamily: "monospace" }}>{`${watch.repo}#${watch.number}`}</Text>
+                            </Link>
                             <Text style={{ fontSize: 10.5, color, fontWeight: "600" }}>{label}</Text>
                             <View style={{ flex: 1 }} />
                             <Text style={{ fontSize: 10.5, color: muted }}>{agentLabel(watch.agent)}</Text>
                           </View>
-                          <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19 }}>{watch.title}</Text>
+                          <Link testID={`pr-watched-title-${watch.number}`} href={watch.url} title={watch.url} hoverStyle={{ opacity: 0.72 }} accessibilityHint={t("在浏览器中打开", "Opens in the browser")}>
+                            <Text style={{ fontSize: 13.5, fontWeight: "500", color: fg, lineHeight: 19, textDecorationLine: "underline", textDecorationColor: token("accent"), textUnderlineOffset: 3 }}>{watch.title}</Text>
+                          </Link>
                           {watch.note ? <Text style={{ fontSize: 11, color: muted, lineHeight: 16 }}>{watch.note}</Text> : null}
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                             <Text style={{ fontSize: 10.5, color: faint }}>{watch.checked ? `${t("上次检查", "Checked")} ${clock(watch.checked)}` : t("尚未检查", "Not checked yet")}</Text>
@@ -1283,6 +1338,10 @@ function App() {
                   <Button label={ticketLoading() ? t("读取中…", "Loading…") : t("刷新 inbox", "Refresh inbox")} onPress={() => void loadTickets()} disabled={ticketLoading() || busy()} testID="ticket-refresh" />
                   <Text style={{ fontSize: 11.5, color: muted }}>{t("只列出分配给你的未解决工单", "Only unresolved tickets assigned to you")}</Text>
                 </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
+                  <FilterInput testID="ticket-filter" value={() => ticketFilter()} onChange={(v) => ticketFilter.set(v)} placeholder={t("搜索单号、标题、状态…", "Search id, title, state…")} />
+                  {ticketFilter().trim() ? <Text style={{ fontSize: 11.5, color: muted }}>{t("匹配", "Matches")} {filteredTickets(true).length + filteredTickets(false).length}</Text> : null}
+                </View>
                 {ticketError() ? (
                   <View selectable style={{ padding: 10, borderRadius: 8, backgroundColor: token("destructive-tint") }}>
                     <Text style={{ fontSize: 12, color: token("destructive"), lineHeight: 18 }}>{ticketError()}</Text>
@@ -1297,16 +1356,22 @@ function App() {
                       {ticketLoading() ? t("正在读取 YouTrack…", "Reading YouTrack…") : t("还没有读取。点“刷新 inbox”拉取分配给你的未解决工单。", "Nothing loaded yet. Refresh to read your unresolved tickets from YouTrack.")}
                     </Text>
                   </View>
-                ) : (
-                  <Each of={ticketItems().filter((ticket) => ticket.actionable)} key={(ticket) => ticket.id}>
+                ) : filteredTickets(true).length ? (
+                  <Each of={filteredTickets(true)} key={(ticket) => ticket.id}>
                     {(item) => <TicketRow ticket={item()} />}
                   </Each>
-                )}
+                ) : ticketFilter().trim() ? (
+                  <Text style={{ fontSize: 12.5, color: muted }}>{t("没有匹配的工单", "No tickets match the filter.")}</Text>
+                ) : null}
 
                 <Text style={{ paddingTop: 10, fontSize: 14.5, fontWeight: "600", color: fg }}>{t("其他未解决", "Other unresolved")}</Text>
-                <Each of={ticketItems().filter((ticket) => !ticket.actionable)} key={(ticket) => ticket.id}>
-                  {(item) => <TicketRow ticket={item()} />}
-                </Each>
+                {filteredTickets(false).length ? (
+                  <Each of={filteredTickets(false)} key={(ticket) => ticket.id}>
+                    {(item) => <TicketRow ticket={item()} />}
+                  </Each>
+                ) : ticketFilter().trim() ? (
+                  <Text style={{ fontSize: 12.5, color: muted }}>{t("没有匹配的工单", "No tickets match the filter.")}</Text>
+                ) : null}
               </View>
             </Scroll>
           </View>
