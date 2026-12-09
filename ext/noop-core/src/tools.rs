@@ -36,7 +36,8 @@ Tools:
 - write_file {"path": "...", "content": "..."}: create or replace a file. The owner must approve it.
 - run_shell {"command": "...", "cwd": "..."}: run a shell command in the workspace. The owner must approve it.
 - open_pull_request {"title": "...", "body": "...", "base": "...", "draft": false}: open a GitHub pull request from the current branch with the `gh` CLI. The owner must approve it.
-- pr_comment {"repo": "owner/name", "number": 42, "body": "..."}: post a review comment on a pull request with the `gh` CLI. The owner must approve it. Use it for your verdict on a PR; approving, requesting changes and merging are the owner's decisions and have no tool.
+- pr_comment {"repo": "owner/name", "number": 42, "body": "..."}: post a review comment on a pull request with the `gh` CLI. The owner must approve it. Use it for your verdict on a PR; approving and requesting changes are the owner's decisions and have no tool.
+- merge_pull_request {"repo": "owner/name", "number": 42, "head": "<the headRefOid you reviewed>", "method": "squash"}: merge a pull request with the `gh` CLI. Raises a card the owner decides on; choosing merge runs it, only in repos the owner listed, only when nothing refuses it (open, not a draft, no conflicts, no changes requested, branch protection satisfied, every check green) and only at the head you reviewed. If it is refused, report why and stop: you are woken when CI changes.
 - ask_user {"question": "Merge acme/app#42 now?", "summary": "the facts the owner needs to decide", "options": [{"id": "A", "label": "Merge now (squash)"}, {"id": "B", "label": "Wait for Dan's review"}], "recommend": "A"}: ask the owner something only they can decide (merging, a product call, money). The card waits for their choice and it comes back as the tool result. Do every part that does not depend on the answer first; use it instead of a plain-text question when the work stops on the answer.
 - youtrack_issue {"id": "WATI-123"}: read a YouTrack ticket (description, fields, comments).
 - youtrack_search {"query": "..."}: search YouTrack tickets with a query.
@@ -81,6 +82,17 @@ pub(crate) fn summary(call: &ToolCall) -> String {
                 .unwrap_or_else(|| "?".to_owned());
             let body: String = arg(call, "body").unwrap_or("").chars().take(80).collect();
             format!("pr_comment · {repo}#{number} · {body}…")
+        }
+        "merge_pull_request" => {
+            let repo = arg(call, "repo").unwrap_or("?");
+            let number = call
+                .args
+                .get("number")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            let head = crate::github::short_head(arg(call, "head").unwrap_or("?"));
+            format!("merge_pull_request · {repo}#{number} · {head}")
         }
         "youtrack_comment" => {
             let id = arg(call, "id").unwrap_or("?");
@@ -313,6 +325,7 @@ pub(crate) fn execute(settings: &Settings, call: &ToolCall) -> Result<String, St
         "run_shell" => run_shell(&root, call),
         "open_pull_request" => open_pull_request(&root, call),
         "pr_comment" => pr_comment(&root, call),
+        "merge_pull_request" => merge_pull_request(&root, settings, call),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -482,9 +495,9 @@ fn open_pull_request(root: &Path, call: &ToolCall) -> Result<String, String> {
     Ok(truncate(text.trim().to_owned(), 2_000))
 }
 
-/// Posts a review comment on a pull request. This is the agent's only PR write:
-/// approving, requesting changes and merging stay the owner's decisions, so
-/// there is no tool for them.
+/// Posts a review comment on a pull request. Approving and requesting
+/// changes stay the owner's decisions, so there is no tool for them;
+/// merging runs only through `merge_pull_request` and its card.
 fn pr_comment(root: &Path, call: &ToolCall) -> Result<String, String> {
     let repo = arg(call, "repo")
         .map(|repo| repo.trim().to_owned())
@@ -503,7 +516,81 @@ fn pr_comment(root: &Path, call: &ToolCall) -> Result<String, String> {
     crate::github::comment(root, &repo, number, body)
 }
 
-fn run_shell(root: &Path, call: &ToolCall) -> Result<String, String> {    let command = arg(call, "command")
+/// The arguments of a `merge_pull_request` call, checked once.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MergeArgs {
+    pub repo: String,
+    pub number: u64,
+    /// The head commit the agent read: 4 to 40 hex characters (a short id
+    /// or a full one), any case.
+    pub head: String,
+    /// squash | merge | rebase
+    pub method: String,
+}
+
+/// Validates a `merge_pull_request` call: the repository as `owner/name`,
+/// a PR number, the head the agent reviewed and the merge method (`squash`
+/// unless given). The same check runs when the card is raised and again
+/// when the owner chose merge, so a malformed call never reaches `gh`.
+pub(crate) fn merge_args(call: &ToolCall) -> Result<MergeArgs, String> {
+    let repo = arg(call, "repo")
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+        .ok_or_else(|| "merge_pull_request needs a repo as owner/name".to_owned())?;
+    if !crate::github::valid_repo(repo) {
+        return Err(format!("not an owner/repo name: {repo}"));
+    }
+    let number = call
+        .args
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|number| *number > 0)
+        .ok_or_else(|| "merge_pull_request needs a PR number".to_owned())?;
+    let head = arg(call, "head")
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+        .ok_or_else(|| "merge_pull_request needs the head commit you reviewed".to_owned())?;
+    if !(4..=40).contains(&head.len()) || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "merge_pull_request head must be 4 to 40 hex characters, got {head:?}"
+        ));
+    }
+    let method = match arg(call, "method").map(str::trim) {
+        None | Some("") => "squash".to_owned(),
+        Some(method) if matches!(method.to_ascii_lowercase().as_str(), "squash" | "merge" | "rebase") => {
+            method.to_ascii_lowercase()
+        }
+        Some(other) => {
+            return Err(format!(
+                "merge_pull_request method must be squash, merge or rebase, not {other:?}"
+            ))
+        }
+    };
+    Ok(MergeArgs {
+        repo: repo.to_owned(),
+        number,
+        head: head.to_owned(),
+        method,
+    })
+}
+
+/// Merges a pull request after the owner chose merge on the card. Every
+/// guard runs again here, right before `gh`: the repository is listed,
+/// nothing refuses the merge and the head is still the one on the card.
+fn merge_pull_request(root: &Path, settings: &Settings, call: &ToolCall) -> Result<String, String> {
+    let args = merge_args(call)?;
+    let snapshot = crate::github::view(&args.repo, args.number)?;
+    let allowed = crate::github::parse_merge_repos(&settings.merge_repos);
+    let refusals = crate::github::merge_refusals(&allowed, &args.repo, &snapshot);
+    if !refusals.is_empty() {
+        return Err(crate::github::merge_refusal(&args.repo, args.number, &refusals));
+    }
+    crate::github::head_moved(&args.head, &snapshot.head)?;
+    crate::github::merge(root, &args.repo, args.number, &args.method, &snapshot.head)
+}
+
+fn run_shell(root: &Path, call: &ToolCall) -> Result<String, String> {
+    let command = arg(call, "command")
         .filter(|c| !c.trim().is_empty())
         .ok_or_else(|| "run_shell needs a command".to_owned())?;
     let cwd = match arg(call, "cwd").filter(|c| !c.trim().is_empty()) {
@@ -739,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pr_comment_needs_approval_and_has_no_merge_tool() {
+    fn a_pr_comment_needs_approval_and_a_review_has_no_tool() {
         let comment = call(
             "pr_comment",
             serde_json::json!({"repo": "acme/app", "number": 42, "body": "Verdict: looks good, one nit in src/lib.rs:88"}),
@@ -750,13 +837,81 @@ mod tests {
             "pr_comment · acme/app#42 · Verdict: looks good, one nit in src/lib.rs:88…"
         );
 
-        // The three PR decisions that must stay the owner's have no tool at all.
+        // Approving and requesting changes stay the owner's: no tool at all.
+        // Merging has a tool, but it runs only on the owner's card, never
+        // through `needs_approval`'s plain Approve.
         let dir = temp_dir("pr-comment-merge");
         let settings = settings(&dir);
         for tool in ["pr_merge", "pr_approve", "pr_request_changes"] {
             let call = call(tool, serde_json::json!({"repo": "acme/app", "number": 42}));
             assert!(execute(&settings, &call).is_err(), "{tool} must not exist");
         }
+    }
+
+    #[test]
+    fn merge_pull_request_args_are_checked_before_any_gh_call() {
+        let plain = merge_args(&call(
+            "merge_pull_request",
+            serde_json::json!({"repo": " acme/app ", "number": 42, "head": "ABC123def456789"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain,
+            MergeArgs {
+                repo: "acme/app".to_owned(),
+                number: 42,
+                head: "ABC123def456789".to_owned(),
+                method: "squash".to_owned(),
+            }
+        );
+        let rebase = merge_args(&call(
+            "merge_pull_request",
+            serde_json::json!({"repo": "acme/app", "number": 42, "head": "abc123def", "method": " Rebase"}),
+        ))
+        .unwrap();
+        assert_eq!(rebase.method, "rebase");
+        // A full SHA is accepted too: 40 is the upper bound.
+        assert!(merge_args(&call(
+            "merge_pull_request",
+            serde_json::json!({"repo": "acme/app", "number": 42, "head": "a".repeat(40)}),
+        ))
+        .is_ok());
+
+        let cases = [
+            (serde_json::json!({"number": 42, "head": "abc123def"}), "merge_pull_request needs a repo as owner/name"),
+            (serde_json::json!({"repo": "acme", "number": 42, "head": "abc123def"}), "not an owner/repo name: acme"),
+            (serde_json::json!({"repo": "acme/app --draft", "number": 42, "head": "abc123def"}), "not an owner/repo name: acme/app --draft"),
+            (serde_json::json!({"repo": "acme/app", "head": "abc123def"}), "merge_pull_request needs a PR number"),
+            (serde_json::json!({"repo": "acme/app", "number": 0, "head": "abc123def"}), "merge_pull_request needs a PR number"),
+            (serde_json::json!({"repo": "acme/app", "number": 42}), "merge_pull_request needs the head commit you reviewed"),
+            (serde_json::json!({"repo": "acme/app", "number": 42, "head": "abc"}), "merge_pull_request head must be 4 to 40 hex characters, got \"abc\""),
+            (serde_json::json!({"repo": "acme/app", "number": 42, "head": "abc123xyz"}), "merge_pull_request head must be 4 to 40 hex characters, got \"abc123xyz\""),
+            (serde_json::json!({"repo": "acme/app", "number": 42, "head": "abc123def", "method": "force"}), "merge_pull_request method must be squash, merge or rebase, not \"force\""),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(
+                merge_args(&call("merge_pull_request", args)).unwrap_err(),
+                expected
+            );
+        }
+        let too_long = merge_args(&call(
+            "merge_pull_request",
+            serde_json::json!({"repo": "acme/app", "number": 42, "head": "a".repeat(41)}),
+        ))
+        .unwrap_err();
+        assert!(too_long.starts_with("merge_pull_request head must be 4 to 40 hex characters"));
+    }
+
+    #[test]
+    fn merge_pull_request_shows_its_repo_number_and_short_head() {
+        let merge = call(
+            "merge_pull_request",
+            serde_json::json!({"repo": "acme/app", "number": 42, "head": "abc123def456789", "method": "squash"}),
+        );
+        assert_eq!(summary(&merge), "merge_pull_request · acme/app#42 · abc123def");
+        // The agent loop raises the merge card itself; `needs_approval`
+        // never gives it a plain Approve button.
+        assert!(!needs_approval(&merge));
     }
 
     #[test]

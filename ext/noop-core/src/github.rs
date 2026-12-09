@@ -75,6 +75,9 @@ pub(crate) struct PrSnapshot {
     pub head: String,
     pub review: String,
     pub merge: String,
+    /// MERGEABLE | CONFLICTING | UNKNOWN, as `gh pr view --json mergeable`.
+    /// Empty when `gh` did not report it.
+    pub mergeable: String,
     pub draft: bool,
     pub checks: Vec<CheckRun>,
 }
@@ -204,8 +207,10 @@ pub(crate) fn parse_inbox(raw: &str) -> Result<Vec<PrItem>, String> {
 
 /// The state of one PR, addressed by repository and number. `gh` resolves the
 /// repository through the owner's login, including renamed repositories.
+/// The state of one PR, addressed by repository and number. `gh` resolves the
+/// repository through the owner's login, including renamed repositories.
 pub(crate) fn view(repo: &str, number: u64) -> Result<PrSnapshot, String> {
-    let fields = "title,state,updatedAt,headRefOid,reviewDecision,mergeStateStatus,isDraft,statusCheckRollup";
+    let fields = "title,state,updatedAt,headRefOid,reviewDecision,mergeStateStatus,mergeable,isDraft,statusCheckRollup";
     let raw = gh(&[
         "pr".to_owned(),
         "view".to_owned(),
@@ -215,39 +220,27 @@ pub(crate) fn view(repo: &str, number: u64) -> Result<PrSnapshot, String> {
         "--json".to_owned(),
         fields.to_owned(),
     ])?;
+    parse_snapshot(&raw)
+}
+
+pub(crate) fn parse_snapshot(raw: &str) -> Result<PrSnapshot, String> {
     let value: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("invalid gh response: {e}"))?;
+        serde_json::from_str(raw).map_err(|e| format!("invalid gh response: {e}"))?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
     Ok(PrSnapshot {
-        title: value
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        updated: value
-            .get("updatedAt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        state: value
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        head: value
-            .get("headRefOid")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        review: value
-            .get("reviewDecision")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        merge: value
-            .get("mergeStateStatus")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        title: text("title"),
+        updated: text("updatedAt"),
+        state: text("state"),
+        head: text("headRefOid"),
+        review: text("reviewDecision"),
+        merge: text("mergeStateStatus"),
+        mergeable: text("mergeable"),
         draft: value.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         checks: parse_checks(value.get("statusCheckRollup")),
     })
@@ -286,9 +279,9 @@ pub(crate) fn parse_checks(value: Option<&Value>) -> Vec<CheckRun> {
         .collect()
 }
 
-/// A review comment on a PR, through the owner's `gh` login. Deliberately the
-/// only PR write the agent has: approving, requesting changes and merging stay
-/// the owner's decisions.
+/// A review comment on a PR, through the owner's `gh` login. Approving and
+/// requesting changes stay the owner's decisions and have no tool; merging
+/// runs through [`merge`], and only after the owner chose it on a card.
 pub(crate) fn comment(root: &std::path::Path, repo: &str, number: u64, body: &str) -> Result<String, String> {
     let repo = repo.trim();
     if !valid_repo(repo) {
@@ -326,6 +319,154 @@ pub(crate) fn comment(root: &std::path::Path, repo: &str, number: u64, body: &st
     Ok(format!("commented on {repo}#{number}"))
 }
 
+/// Merges a pull request through the owner's `gh` login with
+/// `gh pr merge <number> --repo <repo> --<method> --match-head-commit <head>`.
+/// The pinned head makes `gh` refuse when a commit landed after the one the
+/// agent read. This runs once the owner chose merge on the card, never on
+/// the agent's word alone.
+pub(crate) fn merge(
+    root: &std::path::Path,
+    repo: &str,
+    number: u64,
+    method: &str,
+    head: &str,
+) -> Result<String, String> {
+    let repo = repo.trim();
+    if !valid_repo(repo) {
+        return Err(format!("not an owner/repo name: {repo}"));
+    }
+    let flag = match method {
+        "squash" | "merge" | "rebase" => format!("--{method}"),
+        other => return Err(format!("unknown merge method: {other}")),
+    };
+    let bin = crate::providers::find_cli("gh")?;
+    let output = Command::new(bin)
+        .args([
+            "pr",
+            "merge",
+            &number.to_string(),
+            "--repo",
+            repo,
+            &flag,
+            "--match-head-commit",
+            head,
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run gh: {e}"))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        let detail: String = text.trim().chars().take(2_000).collect();
+        return Err(if detail.is_empty() {
+            "gh pr merge failed".to_owned()
+        } else {
+            format!("gh pr merge failed: {detail}")
+        });
+    }
+    Ok(format!(
+        "merged {repo}#{number} at {} (--{method})",
+        short_head(head)
+    ))
+}
+
+/// The first nine characters of a commit id, the length `gh` and GitHub
+/// show. A shorter head is shown as it is.
+pub(crate) fn short_head(head: &str) -> String {
+    head.chars().take(9).collect()
+}
+
+/// The repositories the owner lets the agent merge in, from the Settings
+/// text: split on commas and whitespace, lowercased, only `owner/name`
+/// shapes, each once, in the order written.
+pub(crate) fn parse_merge_repos(raw: &str) -> Vec<String> {
+    let mut repos: Vec<String> = Vec::new();
+    for entry in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() || !valid_repo(&entry) || repos.contains(&entry) {
+            continue;
+        }
+        repos.push(entry);
+    }
+    repos
+}
+
+/// Everything that refuses a merge of `snapshot`, one line each, in the
+/// order the owner would want to read them. Empty means nothing refuses
+/// it. Pure: the agent loop and the tool both ask this before a merge, so
+/// the rules live here once.
+pub(crate) fn merge_refusals(allowed: &[String], repo: &str, snapshot: &PrSnapshot) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let lower = repo.to_ascii_lowercase();
+    if !allowed.contains(&lower) {
+        let list = if allowed.is_empty() {
+            "empty".to_owned()
+        } else {
+            allowed.join(", ")
+        };
+        reasons.push(format!(
+            "{repo} is not in the owner's merge list ({list}): the owner merges it"
+        ));
+    }
+    if snapshot.state != "OPEN" {
+        reasons.push(format!("PR is {}", snapshot.state));
+    }
+    if snapshot.draft {
+        reasons.push("PR is a draft".to_owned());
+    }
+    match snapshot.mergeable.as_str() {
+        "CONFLICTING" => reasons.push("PR has merge conflicts".to_owned()),
+        "UNKNOWN" => reasons.push(
+            "GitHub is still computing mergeability: ask again on the next poll".to_owned(),
+        ),
+        _ => {}
+    }
+    if snapshot.review == "CHANGES_REQUESTED" {
+        reasons.push("a review requested changes".to_owned());
+    }
+    if snapshot.merge == "BLOCKED" {
+        reasons.push("branch protection blocks it (a required check or review is missing)".to_owned());
+    }
+    if snapshot.checks.is_empty() {
+        reasons.push("no CI checks reported: wait, or the owner merges".to_owned());
+    }
+    for check in &snapshot.checks {
+        if check.unfinished() {
+            reasons.push(format!("{} is still running", check.name));
+        } else if !check.passed() {
+            reasons.push(format!("{} {}", check.name, check.state.to_ascii_lowercase()));
+        }
+    }
+    reasons
+}
+
+/// The tool result for a merge `reasons` refuse: every reason, one per line.
+pub(crate) fn merge_refusal(repo: &str, number: u64, reasons: &[String]) -> String {
+    format!(
+        "cannot merge {repo}#{number}:\n- {}",
+        reasons.join("\n- ")
+    )
+}
+
+/// `expected`, the head the agent read, must still be the PR's head. A push
+/// in between is merged by nobody: the agent reads the PR again.
+pub(crate) fn head_moved(expected: &str, actual: &str) -> Result<(), String> {
+    if expected.eq_ignore_ascii_case(actual) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the head moved from {} to {} since you read it: read the PR again",
+            short_head(expected),
+            short_head(actual)
+        ))
+    }
+}
+
 /// `owner/name`, the only shape `gh --repo` accepts. Kept strict so a model
 /// cannot smuggle flags or a URL through the argument.
 pub(crate) fn valid_repo(repo: &str) -> bool {
@@ -355,6 +496,7 @@ mod tests {
             head: head.to_owned(),
             review: "REVIEW_REQUIRED".to_owned(),
             merge: "CLEAN".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
             draft: false,
             checks,
         }
@@ -378,6 +520,27 @@ mod tests {
         assert_eq!(list[0].repo, "acme/app");
         assert_eq!(list[0].number, 42);
         assert_eq!(list[0].title, "Fix login");
+    }
+
+    #[test]
+    fn parses_the_gh_view_shape_including_mergeability() {
+        let raw = r#"{"title":"Fix login","state":"OPEN","updatedAt":"2026-01-02T03:04:05Z","headRefOid":"abc123","reviewDecision":"CHANGES_REQUESTED","mergeStateStatus":"BLOCKED","mergeable":"CONFLICTING","isDraft":true,"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}"#;
+        let snapshot = parse_snapshot(raw).unwrap();
+        assert_eq!(snapshot.title, "Fix login");
+        assert_eq!(snapshot.state, "OPEN");
+        assert_eq!(snapshot.head, "abc123");
+        assert_eq!(snapshot.review, "CHANGES_REQUESTED");
+        assert_eq!(snapshot.merge, "BLOCKED");
+        assert_eq!(snapshot.mergeable, "CONFLICTING");
+        assert!(snapshot.draft);
+        assert_eq!(snapshot.checks, vec![check("ci", "SUCCESS")]);
+
+        // A `gh` that does not report `mergeable` is not treated as
+        // conflicting: the field is empty and says nothing.
+        let bare = parse_snapshot(r#"{"title":"Fix","state":"OPEN"}"#).unwrap();
+        assert_eq!(bare.mergeable, "");
+        assert!(!bare.draft);
+        assert!(bare.checks.is_empty());
     }
 
     #[test]
@@ -497,5 +660,175 @@ mod tests {
         assert!(!valid_repo("--repo"));
         assert!(!valid_repo("acme/app --draft"));
         assert!(!valid_repo(""));
+    }
+
+    fn listed() -> Vec<String> {
+        parse_merge_repos("acme/app, other/team-app")
+    }
+
+    #[test]
+    fn merge_is_allowed_for_a_green_listed_pr() {
+        let green = snapshot(
+            "abc123def456789",
+            "t",
+            vec![check("build", "SUCCESS"), check("lint", "NEUTRAL")],
+        );
+        assert!(merge_refusals(&listed(), "acme/app", &green).is_empty());
+        // The owner's list is lowercased, so the match ignores case.
+        assert!(merge_refusals(&listed(), "ACME/App", &green).is_empty());
+    }
+
+    #[test]
+    fn merge_is_refused_for_one_reason_at_a_time() {
+        let green = snapshot("abc123def456789", "t", vec![check("build", "SUCCESS")]);
+        let cases: Vec<(&str, PrSnapshot, &str)> = vec![
+            (
+                "not listed",
+                green.clone(),
+                "other/repo is not in the owner's merge list (acme/app): the owner merges it",
+            ),
+            (
+                "empty list",
+                green.clone(),
+                "acme/app is not in the owner's merge list (empty): the owner merges it",
+            ),
+            (
+                "merged",
+                PrSnapshot {
+                    state: "MERGED".to_owned(),
+                    ..green.clone()
+                },
+                "PR is MERGED",
+            ),
+            (
+                "draft",
+                PrSnapshot {
+                    draft: true,
+                    ..green.clone()
+                },
+                "PR is a draft",
+            ),
+            (
+                "conflict",
+                PrSnapshot {
+                    mergeable: "CONFLICTING".to_owned(),
+                    ..green.clone()
+                },
+                "PR has merge conflicts",
+            ),
+            (
+                "unknown",
+                PrSnapshot {
+                    mergeable: "UNKNOWN".to_owned(),
+                    ..green.clone()
+                },
+                "GitHub is still computing mergeability: ask again on the next poll",
+            ),
+            (
+                "changes requested",
+                PrSnapshot {
+                    review: "CHANGES_REQUESTED".to_owned(),
+                    ..green.clone()
+                },
+                "a review requested changes",
+            ),
+            (
+                "blocked",
+                PrSnapshot {
+                    merge: "BLOCKED".to_owned(),
+                    ..green.clone()
+                },
+                "branch protection blocks it (a required check or review is missing)",
+            ),
+            (
+                "no checks",
+                snapshot("abc123def456789", "t", Vec::new()),
+                "no CI checks reported: wait, or the owner merges",
+            ),
+            (
+                "running",
+                snapshot(
+                    "abc123def456789",
+                    "t",
+                    vec![check("build", "SUCCESS"), check("test", "IN_PROGRESS")],
+                ),
+                "test is still running",
+            ),
+            (
+                "failing",
+                snapshot(
+                    "abc123def456789",
+                    "t",
+                    vec![check("build", "SUCCESS"), check("ci", "FAILURE")],
+                ),
+                "ci failure",
+            ),
+        ];
+        for (label, case, expected) in cases {
+            let allowed = if label == "not listed" {
+                parse_merge_repos("acme/app")
+            } else if label == "empty list" {
+                Vec::new()
+            } else {
+                listed()
+            };
+            let repo = if label == "not listed" { "other/repo" } else { "acme/app" };
+            assert_eq!(
+                merge_refusals(&allowed, repo, &case),
+                vec![expected.to_owned()],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_refusals_list_every_reason_in_order() {
+        let mut bad = snapshot(
+            "abc123def456789",
+            "t",
+            vec![check("build", "FAILURE"), check("test", "QUEUED")],
+        );
+        bad.draft = true;
+        assert_eq!(
+            merge_refusals(&parse_merge_repos("team/x"), "acme/app", &bad),
+            vec![
+                "acme/app is not in the owner's merge list (team/x): the owner merges it".to_owned(),
+                "PR is a draft".to_owned(),
+                "build failure".to_owned(),
+                "test is still running".to_owned(),
+            ]
+        );
+        assert_eq!(
+            merge_refusal("acme/app", 42, &["a".to_owned(), "b".to_owned()]),
+            "cannot merge acme/app#42:\n- a\n- b"
+        );
+    }
+
+    #[test]
+    fn merge_repo_list_is_split_lowercased_filtered_and_deduped() {
+        assert!(parse_merge_repos("").is_empty());
+        assert!(parse_merge_repos("  \n, \n").is_empty());
+        assert_eq!(
+            parse_merge_repos("ACME/App, foo/bar\nacme/app"),
+            vec!["acme/app".to_owned(), "foo/bar".to_owned()]
+        );
+        // Only `owner/name` shapes: a bare name, a flag, a third path
+        // component or a URL is dropped, the valid entries around it kept.
+        assert_eq!(
+            parse_merge_repos("acme\n--repo acme/app/extra https://x/y\nb/c.d_e-f"),
+            vec!["b/c.d_e-f".to_owned()]
+        );
+    }
+
+    #[test]
+    fn merge_is_pinned_to_the_head_the_agent_read() {
+        assert_eq!(head_moved("ABC123", "abc123"), Ok(()));
+        assert_eq!(
+            head_moved("abc123def", "fff9000abc").unwrap_err(),
+            "the head moved from abc123def to fff9000ab since you read it: read the PR again"
+        );
+        // A short head is shown whole, never cut into a shorter one.
+        assert_eq!(short_head("abc"), "abc");
+        assert_eq!(short_head("abc123def456"), "abc123def");
     }
 }

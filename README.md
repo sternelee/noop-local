@@ -36,8 +36,13 @@ Rust core inside the same process. There is no `noop` daemon, no Cloudflare Work
   **not** `updatedAt`, so a comment cannot wake the agent. CI decides *when* it runs: while any check is still running the
   poller waits, and the transition to green or red is what wakes it. A PR whose head has not moved is not reviewed twice.
   The agent's job is a verdict, not a patch: it reads the diff, comments and checks, fixes only what needs fixing, and
-  posts its findings with `pr_comment`. Approving, requesting changes and merging have no tool at all — those stay the
-  owner's decisions. An approval waiting on one PR's task holds back that watch only, not every watch.
+  posts its findings with `pr_comment`. After the verdict the agent may call `merge_pull_request`: the owner
+  decides on the card (`Merge now` runs it, `Hold` does not). Three guards hold it back — the repo list in Settings
+  (`merge_repos`), the refusals (closed, a draft, conflicts, changes requested, branch protection, no checks, a
+  check still running or red) and the pinned head — and they are enforced when the card is raised and again before
+  `gh pr merge --match-head-commit`. A refused call never raises a card: the agent reads why and stops, and the
+  poller wakes it when CI changes. Approving and requesting changes have no tool at all. An approval waiting on
+  one PR's task holds back that watch only, not every watch.
 - **YouTrack tickets**: the Tickets screen lists the unresolved tickets assigned to the owner (`/tickets/inbox`), with the
   actionable ones (`1. Open`, `2.1 In Progress`) first. Taking one over creates a task for the picked agent with a fixed
   step-by-step prompt (read the ticket, pick the repo, branch, implement, PR, comment, move to Code Review). The model
@@ -63,7 +68,8 @@ nsh check               # Rust crate + TypeScript
 bash test.sh             # isolated store, one test file at a time
 ```
 
-`test.sh` also runs the Rust unit tests: **80 tests** (61 Rust + 19 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+`test.sh` also runs the Rust unit tests: **94 tests** (73 Rust + 21 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
+Its fake `gh` answers `pr view` with `GH_FAKE_CHECKS` / `GH_FAKE_STATE` when set, else with `<data dir>/gh-fake/checks.json` and `state` when a test wrote them, and appends every `pr merge` call to `GH_FAKE_LOG`; `Merge.test.tsx` uses those to hand the agent a green or a red PR and to check the merge it ran.
 `Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx`, `Tickets.test.tsx`, `Pending.test.tsx` and `Decision.test.tsx` drive
 the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
 `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
@@ -134,5 +140,10 @@ prompt is sent by the CLI. They are invoked with tools disabled/read-only so fil
 through local approvals. A watched PR sends its title, URL and diff/comments (when the agent reads them) through the
 same provider or CLI. `gh` uses the owner's login; the inbox and PR polls make read-only GitHub requests, and
 `open_pull_request` uses the workspace's git remote.
+Merging (`merge_pull_request`) never happens without the owner's click on the card and never outside the
+repositories listed in Settings → Merging (`merge_repos`); an empty list means the agent reviews only. Even then
+the merge is refused unless the PR is open, not a draft, free of conflicts and requested changes, unblocked by
+branch protection and green on every check, and it is pinned to the head the agent reviewed, so a later push
+makes `gh` refuse it.
 
 The Rust request API is the seam where the next parts land.

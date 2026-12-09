@@ -18,7 +18,7 @@ type PrItem = { repo: string; number: number; title: string; url: string; update
 type PrWatch = { id: string; repo: string; number: number; title: string; url: string; agent: string; status: string; fingerprint: string; pr_updated: string; checked: number; last_task: number; note: string; reviewed_head: string; ci: string; task: string };
 type Pending = { id: string; task: string; tool: string; args: Record<string, unknown>; summary: string; created: number; kind?: string; question?: string; options?: { id: string; label: string }[]; recommendation?: string | null };
 type Routine = { id: string; name: string; prompt: string; updated: number };
-type Settings = { display_name: string; workspace: string; provider: string; model: string; api_base: string; api_key: string; locale: string; youtrack_url?: string; youtrack_token?: string };
+type Settings = { display_name: string; workspace: string; provider: string; model: string; api_base: string; api_key: string; locale: string; youtrack_url?: string; youtrack_token?: string; merge_repos?: string };
 type Ticket = { id: string; summary: string; state: string; updated: string; project: string; url: string; actionable?: boolean };
 type State = {
   settings: Settings; messages: Message[]; tasks: Task[]; pending: Pending | null;
@@ -129,7 +129,7 @@ function App() {
   const memory = signal("");
   const routineName = signal("");
   const routinePrompt = signal("");
-  const settingsSection = signal<"all" | "model" | "workspace" | "youtrack" | "memory" | "data" | "about">("all");
+  const settingsSection = signal<"all" | "model" | "workspace" | "youtrack" | "merging" | "memory" | "data" | "about">("all");
   const confirmClear = signal(false);
   const prItems = signal<PrItem[]>([]);
   const prAgents = signal<Record<string, string>>({});
@@ -506,13 +506,14 @@ function App() {
     </View>
   );
 
-  const showSection = (section: "model" | "workspace" | "youtrack" | "memory" | "data" | "about") =>
+  const showSection = (section: "model" | "workspace" | "youtrack" | "merging" | "memory" | "data" | "about") =>
     settingsSection() === "all" || settingsSection() === section;
 
   const settingsTitle = () =>
     settingsSection() === "model" ? t("模型", "Model")
       : settingsSection() === "workspace" ? t("工作区", "Workspace")
       : settingsSection() === "youtrack" ? t("YouTrack", "YouTrack")
+      : settingsSection() === "merging" ? t("合并", "Merging")
       : settingsSection() === "memory" ? t("长期记忆", "Long-term memory")
       : settingsSection() === "data" ? t("本地数据", "Local data")
       : settingsSection() === "about" ? t("关于", "About")
@@ -522,12 +523,13 @@ function App() {
     settingsSection() === "model" ? t("选择谁来回复：API Provider，或本机已登录的 CLI。", "Choose who replies: an API provider or a CLI already logged in here.")
       : settingsSection() === "workspace" ? t("agent 的文件工具以这里为根；shell 命令需要你逐次批准。", "The agent's file tools use this root; shell commands need your approval each time.")
       : settingsSection() === "youtrack" ? t("读取分配给你的工单；评论和状态修改需要你批准。", "Reads the tickets assigned to you; comments and state changes wait for your approval.")
+      : settingsSection() === "merging" ? t("agent 只能在列出的仓库里提议合并，且每次都由你在卡片上决定。", "The agent may propose merges only in the listed repos, and you decide each one on a card.")
       : settingsSection() === "memory" ? t("每次请求都会带上这些参考信息。", "These notes travel with every request as reference.")
       : settingsSection() === "data" ? t("数据保存在本机；没有账号或云端同步；模型请求会发给你选择的 Provider。", "Data is stored here; no account or cloud sync; model requests go to the provider you choose.")
       : settingsSection() === "about" ? t("Noop Local 的版本与运行方式。", "The version and shape of Noop Local.")
       : t("全部配置都在客户端内完成，不读写命令行的配置文件。", "Everything is configured in the app; no command-line config files.");
 
-  const SettingsNav = (props: { id: "all" | "model" | "workspace" | "youtrack" | "memory" | "data" | "about"; label: string; glyph: Glyph }) => (
+  const SettingsNav = (props: { id: "all" | "model" | "workspace" | "youtrack" | "merging" | "memory" | "data" | "about"; label: string; glyph: Glyph }) => (
     <View
       role="button"
       testID={`settings-nav-${props.id}`}
@@ -1497,6 +1499,7 @@ function App() {
                 <SettingsNav id="model" glyph="model" label={t("模型", "Model")} />
                 <SettingsNav id="workspace" glyph="workspace" label={t("工作区", "Workspace")} />
                 <SettingsNav id="youtrack" glyph="tickets" label="YouTrack" />
+                <SettingsNav id="merging" glyph="prs" label={t("合并", "Merging")} />
                 <SettingsNav id="memory" glyph="memory" label={t("长期记忆", "Memory")} />
                 <SettingsNav id="data" glyph="data" label={t("本地数据", "Local data")} />
                 <SettingsNav id="about" glyph="about" label={t("关于", "About")} />
@@ -1512,6 +1515,7 @@ function App() {
                       <SettingsNav id="model" glyph="model" label={t("模型", "Model")} />
                       <SettingsNav id="workspace" glyph="workspace" label={t("工作区", "Workspace")} />
                       <SettingsNav id="youtrack" glyph="tickets" label="YouTrack" />
+                <SettingsNav id="merging" glyph="prs" label={t("合并", "Merging")} />
                       <SettingsNav id="memory" glyph="memory" label={t("长期记忆", "Memory")} />
                       <SettingsNav id="data" glyph="data" label={t("本地数据", "Local data")} />
                       <SettingsNav id="about" glyph="about" label={t("关于", "About")} />
@@ -1623,6 +1627,22 @@ function App() {
                           masked
                           hint={t("留空则读取环境变量 YOUTRACK_TOKEN", "Leave empty to use the YOUTRACK_TOKEN environment variable")}
                           onChange={(v) => patch("youtrack_token", v)}
+                        />
+                      </View>
+                    </View>
+                  ) : null}
+
+                  {showSection("merging") ? (
+                    <View style={{ gap: 8 }}>
+                      <Text style={{ fontSize: 14.5, fontWeight: "600", color: fg }}>{t("合并", "Merging")}</Text>
+                      <View style={{ padding: 14, borderRadius: 14, backgroundColor: inset, gap: 14 }}>
+                        <Field
+                          label={t("可合并的仓库", "Repos the agent may merge")} testID="setting-merge-repos"
+                          value={settings()?.merge_repos ?? ""}
+                          multiline
+                          placeholder="owner/repo"
+                          hint={t("每行或逗号分隔一个 owner/repo。留空 = agent 只审查，从不合并。", "One owner/repo per line or comma. Empty: the agent reviews only and never merges.")}
+                          onChange={(v) => patch("merge_repos", v)}
                         />
                       </View>
                     </View>

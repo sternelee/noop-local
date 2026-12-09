@@ -116,6 +116,11 @@ pub(crate) struct Settings {
     /// key; when empty, the `YOUTRACK_TOKEN` environment variable is read.
     #[serde(default)]
     youtrack_token: String,
+    /// The repositories the agent may merge in, as `owner/name` entries
+    /// separated by commas or whitespace. Empty: the agent reviews only and
+    /// never merges. Even when listed, a merge runs only on the owner's card.
+    #[serde(default)]
+    merge_repos: String,
 }
 
 impl Default for Settings {
@@ -130,6 +135,7 @@ impl Default for Settings {
             locale: "zh".to_owned(),
             youtrack_url: "https://clareai.myjetbrains.com".to_owned(),
             youtrack_token: String::new(),
+            merge_repos: String::new(),
         }
     }
 }
@@ -212,16 +218,22 @@ impl Default for PrWatch {
     }
 }
 
+/// One choice on a waiting card. An option with `run` set executes the
+/// card's tool when the owner picks it: an approval's approve, or the merge
+/// on a `merge_pull_request` card. Every other option only answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PendingOption {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub run: bool,
 }
 
-/// The one card waiting for the owner. A `question` (an `ask_user` call) asks
-/// them to pick an option or answer in their own words; an `approval` gates a
-/// tool that runs only once they approve it. Older stores have only the
-/// first six fields; `load_pending` fills the rest in as an approval.
+/// The one card waiting for the owner. A `question` (an `ask_user` call, or
+/// a merge the agent proposes) asks them to pick an option or answer in
+/// their own words; an `approval` gates a tool that runs only once they
+/// approve it. Older stores have only the first six fields; `load_pending`
+/// fills the rest in as an approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub id: String,
@@ -437,22 +449,32 @@ fn load_pending(root: &Path) -> Option<Pending> {
     if pending.kind.is_empty() {
         pending.kind = "approval".to_owned();
     }
+    if pending.kind == "approval" {
+        // Options written before they carried `run`: Approve still runs
+        // the tool.
+        for option in &mut pending.options {
+            option.run = option.id == "approve";
+        }
+    }
     Some(pending)
 }
 
-/// The two choices on an approval card.
+/// The two choices on an approval card: Approve runs the tool, Deny does not.
 fn approval_options() -> Vec<PendingOption> {
     vec![
         PendingOption {
             id: "approve".to_owned(),
             label: "Approve".to_owned(),
+            run: true,
         },
         PendingOption {
             id: "deny".to_owned(),
             label: "Deny".to_owned(),
+            run: false,
         },
     ]
 }
+
 
 fn save_pending(root: &Path, pending: Option<&Pending>) -> Result<(), String> {
     let path = pending_path(root);
@@ -889,16 +911,54 @@ async fn run_agent(
                 options: question
                     .options
                     .into_iter()
-                    .map(|(id, label)| PendingOption { id, label })
+                    .map(|(id, label)| PendingOption { id, label, run: false })
                     .collect(),
                 recommendation: question.recommendation,
             };
-            let note = if settings.locale.starts_with("zh") {
-                format!("需要你决定：{}", pending.question)
-            } else {
-                format!("Needs your decision: {}", pending.question)
+            wait_for_owner(root, task, &pending, &decision_note(&settings, &pending.question))?;
+            return Ok(());
+        }
+
+        if call.tool == "merge_pull_request" {
+            // Nothing merges on the agent's word. The call is checked here
+            // against the PR as it is now; the card the owner answers is the
+            // only way the tool runs, and it checks everything again.
+            let args = match tools::merge_args(&call) {
+                Ok(args) => args,
+                Err(error) => {
+                    note_tool_result(root, task, &call, &format!("tool error: {error}"))?;
+                    continue;
+                }
             };
-            wait_for_owner(root, task, &pending, &note)?;
+            let number = args.number;
+            let viewed = blocking({
+                let repo = args.repo.clone();
+                move || github::view(&repo, number)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("github task failed: {error}")));
+            let snapshot = match viewed {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    note_tool_result(root, task, &call, &format!("tool error: {error}"))?;
+                    continue;
+                }
+            };
+            let allowed = github::parse_merge_repos(&settings.merge_repos);
+            let refusals = github::merge_refusals(&allowed, &args.repo, &snapshot);
+            let refused = if refusals.is_empty() {
+                github::head_moved(&args.head, &snapshot.head).err()
+            } else {
+                Some(github::merge_refusal(&args.repo, args.number, &refusals))
+            };
+            if let Some(reason) = refused {
+                // A refused merge raises no card: the model reads why and
+                // stops, and the poller wakes it when CI changes.
+                note_tool_result(root, task, &call, &format!("tool error: {reason}"))?;
+                continue;
+            }
+            let pending = merge_card(task, &call, &snapshot, &args.method);
+            wait_for_owner(root, task, &pending, &decision_note(&settings, &pending.question))?;
             return Ok(());
         }
 
@@ -1034,13 +1094,16 @@ async fn approve_at(root: &Path, body: &str) -> Result<String, String> {
         args: pending.args.clone(),
     };
     let result = if pending.kind == "question" {
-        // A question runs no tool: the owner's answer is the whole result.
+        // A question runs no tool unless the chosen option says so (a merge
+        // card's `merge`): the owner's answer is the result, and the tool's
+        // output follows it on the next line.
         match decision {
             Decision::Option(option) => {
-                if zh {
-                    format!("你选择了 {}：{}。", option.id, option.label)
+                let chosen = chose(zh, &option);
+                if option.run {
+                    format!("{chosen}\n{}", run_tool(&settings, &call).await)
                 } else {
-                    format!("You chose {}: {}.", option.id, option.label)
+                    chosen
                 }
             }
             Decision::Text(text) => {
@@ -1052,7 +1115,7 @@ async fn approve_at(root: &Path, body: &str) -> Result<String, String> {
             }
         }
     } else {
-        let approved = matches!(&decision, Decision::Option(option) if option.id == "approve");
+        let approved = matches!(&decision, Decision::Option(option) if option.run);
         if approved {
             run_tool(&settings, &call).await
         } else {
@@ -1234,7 +1297,11 @@ async fn prs_poll_flow() -> Result<String, String> {
                 if snapshot.state != "OPEN" {
                     watch.fingerprint = fingerprint;
                     watch.status = "done".to_owned();
-                    watch.note = "PR is closed".to_owned();
+                    watch.note = if snapshot.state == "MERGED" {
+                        "PR is merged".to_owned()
+                    } else {
+                        "PR is closed".to_owned()
+                    };
                 } else if !snapshot.wake_ready() {
                     // CI is still running. The verdict is part of the
                     // fingerprint, so the transition to green or red is what
@@ -1318,14 +1385,15 @@ async fn prs_poll_flow() -> Result<String, String> {
 2. 判断：这个改动是否必要、是否最小、是否符合仓库风格？有没有会出问题的地方？\n\
 3. 需要修改就做最小修改、跑相关测试、推送；不需要修改就什么都不动。\n\
 4. 用 pr_comment 把你的结论写到 PR 上（发现的问题带 file:line，写清你跑了什么、结果如何）。\n\
-5. 向 owner 报告：PR 链接、你的判断、测试结果、还有什么没验证。\n\
-\n\
-合并、approve、request-changes 都是 owner 的决定，不要自己做。写文件或运行命令前先请求批准。",
+5. 向 owner 报告：PR 链接、你的判断、测试结果、还有什么没验证。如果你判断这个 PR 可以原样合入，就调用 merge_pull_request，head 用你审查过的 {}：合不合由 owner 在卡片上决定。\n\
+被拒绝时（CI 还在跑、有人要求修改、草稿、有冲突、仓库不在可合并列表里）说明原因并停下：CI 变化时会再次唤醒你。\n\
+Approve 和 request-changes 是 owner 的决定，不要自己做；合并只通过 merge_pull_request 的卡片。写文件或运行命令前先请求批准。",
                     watch.number,
                     watch.repo,
                     snapshot.title,
                     watch.url,
-                    snapshot.ci_summary()
+                    snapshot.ci_summary(),
+                    snapshot.head
                 )
             } else {
                 format!(
@@ -1335,14 +1403,14 @@ This PR was assigned to you. Decide whether it should land before touching it:\n
 2. Judge it: is the change wanted, minimal and consistent with the codebase? What could go wrong?\n\
 3. If it needs work, make the smallest fix, run the relevant tests and push. If it does not, change nothing.\n\
 4. Post your verdict on the PR with pr_comment (findings with file:line, what you ran, what came back).\n\
-5. Report to the owner: the PR link, your verdict, test results, and anything you could not verify.\n\
-\n\
-Merging, approving and requesting changes are the owner's decisions, never yours. Ask for approval before writing files or running commands.",
+5. Report to the owner: the PR link, your verdict, test results, and anything you could not verify. If your verdict is that the PR should land as it is, call merge_pull_request with the head you reviewed, {}: the owner decides on the card. When it is refused (CI still running, changes requested, a draft, conflicts, the repo not listed), report why and stop; you are woken again when CI changes.\n\
+Approving and requesting changes stay the owner's, and merging happens only through the merge_pull_request card. Ask for approval before writing files or running commands.",
                     watch.number,
                     watch.repo,
                     snapshot.title,
                     watch.url,
-                    snapshot.ci_summary()
+                    snapshot.ci_summary(),
+                    snapshot.head
                 )
             };
             append_note(&root, &task.id, "user", &prompt)?;
@@ -1391,6 +1459,95 @@ async fn tickets_inbox_flow() -> Result<String, String> {
 
 /// The prompt a ticket task starts with. The same English steps run in both
 /// locales; the owner's language only decides how the agent reports back.
+/// The system note that a card waits for the owner, in their language.
+fn decision_note(settings: &Settings, question: &str) -> String {
+    if settings.locale.starts_with("zh") {
+        format!("需要你决定：{question}")
+    } else {
+        format!("Needs your decision: {question}")
+    }
+}
+
+/// What the owner chose on a question card, as the model reads it.
+fn chose(zh: bool, option: &PendingOption) -> String {
+    if zh {
+        format!("你选择了 {}：{}。", option.id, option.label)
+    } else {
+        format!("You chose {}: {}.", option.id, option.label)
+    }
+}
+
+/// Records a tool result as the run's `tool` note.
+fn note_tool_result(
+    root: &Path,
+    task: &str,
+    call: &tools::ToolCall,
+    result: &str,
+) -> Result<(), String> {
+    let _guard = lock();
+    append_note(root, task, "tool", &format!("{} → {result}", tools::summary(call)))
+}
+
+/// The card a `merge_pull_request` call raises once nothing refuses it: a
+/// question with the facts the owner needs and two options. Only `merge` runs
+/// the tool, pinned to the head the agent read; `hold` answers and runs
+/// nothing. Pure, so it can be checked without a provider or `gh`.
+fn merge_card(task: &str, call: &tools::ToolCall, snapshot: &github::PrSnapshot, method: &str) -> Pending {
+    let text = |key: &str| {
+        call.args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let repo = text("repo");
+    let number = call.args.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let mut pinned = call.args.clone();
+    if let Some(object) = pinned.as_object_mut() {
+        object.insert("head".to_owned(), Value::String(snapshot.head.clone()));
+        object.insert("method".to_owned(), Value::String(method.to_owned()));
+    }
+    let review = if snapshot.review.is_empty() {
+        "none"
+    } else {
+        snapshot.review.as_str()
+    };
+    let merge = if snapshot.merge.is_empty() {
+        "unknown"
+    } else {
+        snapshot.merge.as_str()
+    };
+    let head = github::short_head(&snapshot.head);
+    Pending {
+        id: format!("P-{}", &message_id()[2..]),
+        task: task.to_owned(),
+        tool: "merge_pull_request".to_owned(),
+        args: pinned,
+        summary: format!(
+            "{}\nCI: {}\nReview: {review} · Merge state: {merge} · Head {head}\nMerges with --{method}, pinned to this head.",
+            snapshot.title,
+            snapshot.ci_summary()
+        ),
+        created: now_ms(),
+        kind: "question".to_owned(),
+        question: format!("Merge {repo}#{number} now?"),
+        options: vec![
+            PendingOption {
+                id: "merge".to_owned(),
+                label: format!("Merge now ({method})"),
+                run: true,
+            },
+            PendingOption {
+                id: "hold".to_owned(),
+                label: "Hold for now".to_owned(),
+                run: false,
+            },
+        ],
+        recommendation: Some("merge".to_owned()),
+    }
+}
+
 fn takeover_prompt(id: &str, summary: &str, url: &str, language: &str) -> String {
     format!(
         "Implement YouTrack ticket {id}: {summary} ({url}).\n\
@@ -1655,6 +1812,7 @@ fn save_settings_at(root: &Path, body: &str) -> Result<String, String> {
     read("locale", &mut settings.locale);
     read("youtrack_url", &mut settings.youtrack_url);
     read("youtrack_token", &mut settings.youtrack_token);
+    read("merge_repos", &mut settings.merge_repos);
     if settings.locale.is_empty() {
         settings.locale = "zh".to_owned();
     }
@@ -1703,12 +1861,13 @@ mod tests {
         let dir = temp_root("settings");
         let saved = save_settings_at(
             &dir,
-            r#"{"display_name":"Jason","model":"claude-sonnet-4-5"}"#,
+            r#"{"display_name":"Jason","model":"claude-sonnet-4-5","merge_repos":"ACME/App, team/x"}"#,
         )
         .unwrap();
         let value: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(value["settings"]["display_name"], "Jason");
         assert_eq!(value["settings"]["model"], "claude-sonnet-4-5");
+        assert_eq!(value["settings"]["merge_repos"], "ACME/App, team/x");
         assert!(dir.join("settings.json").exists());
         let _ = fs::remove_dir_all(dir);
     }
@@ -1856,10 +2015,12 @@ mod tests {
                 PendingOption {
                     id: "A".to_owned(),
                     label: "Merge now (squash)".to_owned(),
+                    run: false,
                 },
                 PendingOption {
                     id: "B".to_owned(),
                     label: "Wait for Dan's review".to_owned(),
+                    run: false,
                 },
             ],
             recommendation: Some("A".to_owned()),
@@ -1941,6 +2102,7 @@ mod tests {
         let b = PendingOption {
             id: "B".to_owned(),
             label: "Wait for Dan's review".to_owned(),
+            run: false,
         };
         // Option ids match case-insensitively, and the choice is trimmed.
         assert_eq!(decide(&question, "B", false).unwrap(), Decision::Option(b.clone()));
@@ -2049,6 +2211,122 @@ mod tests {
         assert_eq!(load_pending(&dir).unwrap().id, "P-1");
         assert_eq!(load_tasks(&dir)[0].status, "waiting");
         assert!(tool_notes(&dir).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+    fn merge_snapshot() -> github::PrSnapshot {
+        github::PrSnapshot {
+            title: "Fix the login test".to_owned(),
+            updated: "t".to_owned(),
+            state: "OPEN".to_owned(),
+            head: "abc123def456789".to_owned(),
+            review: "APPROVED".to_owned(),
+            merge: "CLEAN".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            draft: false,
+            checks: vec![github::CheckRun {
+                name: "ci".to_owned(),
+                state: "SUCCESS".to_owned(),
+            }],
+        }
+    }
+
+    fn merge_call() -> tools::ToolCall {
+        tools::ToolCall {
+            tool: "merge_pull_request".to_owned(),
+            args: json!({"repo": "acme/app", "number": 42, "head": "abc123def456789", "method": "Squash"}),
+        }
+    }
+
+    /// A merge card whose tool is swapped for a shell command the test can
+    /// run without `gh`: only the card's mechanics are under test here.
+    fn merge_question(task: &str, command: &str) -> Pending {
+        let mut pending = merge_card(task, &merge_call(), &merge_snapshot(), "squash");
+        pending.id = "P-1".to_owned();
+        pending.created = 1;
+        pending.tool = "run_shell".to_owned();
+        pending.args = json!({"command": command});
+        pending
+    }
+
+    #[test]
+    fn merge_card_shows_the_facts_pins_the_head_and_lets_only_merge_run() {
+        let pending = merge_card("T-0001", &merge_call(), &merge_snapshot(), "squash");
+        assert_eq!(pending.task, "T-0001");
+        assert_eq!(pending.kind, "question");
+        assert_eq!(pending.tool, "merge_pull_request");
+        assert_eq!(pending.question, "Merge acme/app#42 now?");
+        assert_eq!(
+            pending.summary,
+            "Fix the login test\nCI: 1 checks passed\nReview: APPROVED · Merge state: CLEAN · Head abc123def\nMerges with --squash, pinned to this head."
+        );
+        // The card carries the resolved method and the full head, so the
+        // tool that runs after the click needs nothing more from the model.
+        assert_eq!(
+            pending.args,
+            json!({"repo": "acme/app", "number": 42, "head": "abc123def456789", "method": "squash"})
+        );
+        let options: Vec<(&str, &str, bool)> = pending
+            .options
+            .iter()
+            .map(|option| (option.id.as_str(), option.label.as_str(), option.run))
+            .collect();
+        assert_eq!(
+            options,
+            vec![("merge", "Merge now (squash)", true), ("hold", "Hold for now", false)]
+        );
+        assert_eq!(pending.recommendation.as_deref(), Some("merge"));
+
+        // A missing fact reads as none / unknown, never as a verdict.
+        let mut bare = merge_snapshot();
+        bare.review.clear();
+        bare.merge.clear();
+        let card = merge_card("T-0001", &merge_call(), &bare, "rebase");
+        assert!(card.summary.contains("Review: none · Merge state: unknown · Head abc123def"));
+        assert_eq!(card.options[0].label, "Merge now (rebase)");
+    }
+
+    #[tokio::test]
+    async fn choosing_merge_on_a_question_card_runs_the_tool() {
+        let dir = temp_root("merge-run");
+        waiting_on(&dir, &merge_question("T-0001", "echo merged"));
+
+        approve_at(&dir, r#"{"id":"P-1","choice":"merge"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            tool_notes(&dir),
+            ["Merge acme/app#42 now? → You chose merge: Merge now (squash).\nexit 0\nmerged\n"]
+        );
+        assert!(load_pending(&dir).is_none());
+        assert_eq!(load_tasks(&dir)[0].status, "done");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn holding_on_a_merge_card_runs_nothing() {
+        let dir = temp_root("merge-hold");
+        waiting_on(&dir, &merge_question("T-0001", "touch ran.txt"));
+
+        approve_at(&dir, r#"{"id":"P-1","choice":"hold"}"#)
+            .await
+            .unwrap();
+        assert!(!dir.join("workspace/ran.txt").exists());
+        assert_eq!(
+            tool_notes(&dir),
+            ["Merge acme/app#42 now? → You chose hold: Hold for now."]
+        );
+        assert_eq!(load_tasks(&dir)[0].status, "done");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_approval_card_written_before_run_still_runs_its_tool() {
+        let dir = temp_root("pending-old-run");
+        let old = r#"{"id":"P-1","task":"T-0001","tool":"run_shell","args":{"command":"ls"},"summary":"run_shell · ls · cwd .","created":1,"kind":"approval","question":"run_shell · ls · cwd .","options":[{"id":"approve","label":"Approve"},{"id":"deny","label":"Deny"}]}"#;
+        write_atomic(&pending_path(&dir), old).unwrap();
+        let pending = load_pending(&dir).unwrap();
+        assert!(pending.options[0].run);
+        assert!(!pending.options[1].run);
         let _ = fs::remove_dir_all(dir);
     }
 }
