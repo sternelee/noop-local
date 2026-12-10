@@ -68,12 +68,12 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('ext/**/Cargo.lock', 'nsh.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
-      # Pinned: nsh.lock and noop-core are for nsh 0.8.1, and a newer nsh
-      # refuses to build an older nsh-core.
+      # Pinned: noop-core builds against nsh-core 0.9.0, and nsh refuses to
+      # build against another nsh-core version than its own.
       - name: Install nsh
         run: |
           set -euo pipefail
-          NSH_VERSION=v0.8.1 curl -fsSL https://nsh.dev/install.sh | sh
+          NSH_VERSION=v0.9.0 curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
 
       - name: Toolchain versions
@@ -148,7 +148,7 @@ jobs:
       - name: Install nsh
         shell: pwsh
         run: |
-          $env:NSH_VERSION = 'v0.8.1'
+          $env:NSH_VERSION = 'v0.9.0'
           irm https://nsh.dev/install.ps1 | iex
           Add-Content $env:GITHUB_PATH (Join-Path $env:LOCALAPPDATA 'nsh\bin')
 
@@ -216,7 +216,7 @@ jobs:
       - name: Install nsh
         run: |
           set -euo pipefail
-          NSH_VERSION=v0.8.1 curl -fsSL https://nsh.dev/install.sh | sh
+          NSH_VERSION=v0.9.0 curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
 
       - name: Toolchain versions

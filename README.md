@@ -69,10 +69,20 @@ bash test.sh             # isolated store, one test file at a time
 ```
 
 `test.sh` also runs the Rust unit tests: **94 tests** (73 Rust + 21 UI). `App.test.tsx`, `Local.test.tsx`, `Provider.test.tsx`,
-Its fake `gh` answers `pr view` with `GH_FAKE_CHECKS` / `GH_FAKE_STATE` when set, else with `<data dir>/gh-fake/checks.json` and `state` when a test wrote them, and appends every `pr merge` call to `GH_FAKE_LOG`; `Merge.test.tsx` uses those to hand the agent a green or a red PR and to check the merge it ran.
-`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx`, `Tickets.test.tsx`, `Pending.test.tsx` and `Decision.test.tsx` drive
-the real UI with the headless runner's network stub, so no API key or external network is needed. (`nsh test` without
-`-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
+`Agent.test.tsx`, `Memory.test.tsx`, `Routine.test.tsx`, `Retry.test.tsx`, `Clear.test.tsx`, `Pr.test.tsx`, `Tickets.test.tsx`, `Pending.test.tsx`,
+`Decision.test.tsx` and `Merge.test.tsx` drive the real UI with the headless runner's network stub, so no API key or external
+network is needed. (`nsh test` without `-j 1` runs files in parallel; they share one Rust store, so use the script or `-j 1`.)
+Its fake `gh` answers `pr view` with `GH_FAKE_CHECKS` / `GH_FAKE_STATE` when set, else with `<data dir>/gh-fake/checks.json`
+and `state` when a test wrote them, and appends every `pr merge` call to `GH_FAKE_LOG`; `Merge.test.tsx` uses those to hand
+the agent a green or a red PR and to check the merge it ran.
+
+The crate builds against `nsh-core` 0.9.0, the version of the NSH on this machine (`nsh --version`); CI pins the same
+one. After upgrading NSH, bump `nsh-core` in `ext/noop-core/Cargo.toml` and `NSH_VERSION` in the workflow. If `nsh test`
+then says the crates "were described by" the old nsh, the old describe binary under `target/debug/` is being reused:
+delete it and `.nsh/rust/description.json`, and the next run rebuilds both.
+`package.sh` builds the runner unstripped (`CARGO_PROFILE_RUNNER_STRIP=false`): stripped proc-macro dylibs built for
+the macOS 14 deployment target have a mis-aligned LINKEDIT string pool, which dyld on macOS 26+ refuses to load,
+and the build then dies with a misleading `can't find crate` in some build script.
 
 ## Package (CI)
 

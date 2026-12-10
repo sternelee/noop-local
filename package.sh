@@ -14,6 +14,13 @@ if cargo_path="$(rustup which --toolchain stable cargo 2>/dev/null)"; then
   export PATH="$(dirname "$cargo_path"):$PATH"
 fi
 
+# The runner profile strips, and with the deployment target nsh sets from
+# LSMinimumSystemVersion, the stripped proc-macro dylibs rustc builds come out
+# with a mis-aligned LINKEDIT string pool. dyld on macOS 26+ refuses them, and
+# the build dies with a misleading `can't find crate for \`rustversion\`` in a
+# build script. Unstripped, the dylibs load and the runner is still small.
+export CARGO_PROFILE_RUNNER_STRIP="${CARGO_PROFILE_RUNNER_STRIP:-false}"
+
 VERSION="$(python3 -c 'import json; print(json.load(open("nsh.json"))["version"])')"
 APP=".nsh/out/Noop Local.app"
 case "$(uname -m)" in
